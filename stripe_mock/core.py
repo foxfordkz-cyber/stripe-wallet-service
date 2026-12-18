@@ -61,13 +61,15 @@ class MockStripe:
     # idempotency key -> (request fingerprint, response snapshot)
     _idempotency: dict[str, tuple[str, dict[str, Any]]] = field(default_factory=dict)
     # Fault injection for the next create call.
-    fail_next_create: Literal["lose_response", "unavailable"] | None = None
+    fail_next_create: Literal["lose_response", "unavailable", "reject"] | None = None
     _tasks: set[asyncio.Task[None]] = field(default_factory=set)
 
     # --- API ----------------------------------------------------------------------------
 
     async def create_intent(self, params: dict[str, Any], idempotency_key: str | None) -> dict[str, Any]:
         fault, self.fail_next_create = self.fail_next_create, None
+        if fault == "reject":
+            raise MockError(400, "invalid_request_error", "parameter_invalid_integer", "injected rejection")
         if fault == "unavailable":
             raise MockError(503, "api_error", "service_unavailable", "injected outage")
 

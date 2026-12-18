@@ -16,8 +16,8 @@ from app.errors import NotFound
 from app.models import Order, Topup, Wallet
 
 # Test-only synchronisation point, called right after the wallet lock is taken.
-# Arguments: wallet id and the operation name ("pay", "cancel", "topup_apply", ...).
-WalletLockHook = Callable[[uuid.UUID, str], Awaitable[None]]
+# Arguments: the session holding the lock, wallet id and the operation name ("pay", "cancel", ...).
+WalletLockHook = Callable[[AsyncSession, uuid.UUID, str], Awaitable[None]]
 _after_wallet_lock: WalletLockHook | None = None
 
 
@@ -39,7 +39,7 @@ async def lock_wallet(session: AsyncSession, *, operation: str, wallet_id: uuid.
     if wallet is None:
         raise NotFound("wallet not found", code="wallet_not_found")
     if _after_wallet_lock is not None:
-        await _after_wallet_lock(wallet.id, operation)
+        await _after_wallet_lock(session, wallet.id, operation)
     return wallet
 
 

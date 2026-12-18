@@ -128,7 +128,7 @@ class WebhookConfig(BaseModel):
 
 
 class FaultBody(BaseModel):
-    fail_next_create: Literal["lose_response", "unavailable"] | None = None
+    fail_next_create: Literal["lose_response", "unavailable", "reject"] | None = None
 
 
 class RedeliverBody(BaseModel):

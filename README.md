@@ -1,0 +1,252 @@
+# Stripe Wallet Service
+
+Цифровой кошелёк в USD: пополнение картой через Stripe PaymentIntents, оплата заказов из баланса, полный возврат при отмене. FastAPI + SQLAlchemy 2 (async) + PostgreSQL 17.
+
+**Главная гарантия.** Изменение баланса, статус заказа или пополнения и запись в журнале фиксируются одной транзакцией PostgreSQL. Операции одного кошелька идут по очереди под блокировкой его строки, операции разных кошельков — параллельно. При балансе $100 и двух одновременных заказах по $80 проходит ровно одна оплата, вторая получает `409 insufficient_funds`, в журнале одно списание.
+
+Полное проектирование — [docs/architecture.md](docs/architecture.md). Этот README — как запустить, проверить и сопровождать.
+
+---
+
+## Содержание
+
+1. [Быстрый старт на моке Stripe](#1-быстрый-старт-на-моке-stripe)
+2. [Основной сценарий вручную](#2-основной-сценарий-вручную)
+3. [Запуск с реальными тестовыми ключами Stripe](#3-запуск-с-реальными-тестовыми-ключами-stripe)
+4. [Тесты](#4-тесты)
+5. [Показательная проверка: $100 и два заказа по $80](#5-показательная-проверка-100-и-два-заказа-по-80)
+6. [Ключевые решения](#6-ключевые-решения)
+7. [Допущения и известные ограничения](#7-допущения-и-известные-ограничения)
+8. [Структура проекта и конфигурация](#8-структура-проекта-и-конфигурация)
+9. [Эксплуатация](#9-эксплуатация)
+10. [Логи сессий агента (`agent_sessions/`)](#10-логи-сессий-агента-agent_sessions)
+
+---
+
+## 1. Быстрый старт на моке Stripe
+
+Нужно: Docker Desktop (Compose v2), Python 3.12 — только для smoke-скрипта и тестов.
+
+```powershell
+docker compose --profile mock up -d --build
+```
+
+Поднимутся `db` (PostgreSQL 17, 512 MB), `migrate` (Alembic `upgrade head`, затем завершается), `api` (порт 8000) и `stripe-mock` (порт 12111). Порты опубликованы только на `127.0.0.1`. Секреты по умолчанию — dev-заглушки из `docker-compose.yml`; чтобы поменять, скопируйте `.env.example` в `.env`.
+
+Основной сценарий целиком одной командой — создаёт нового покупателя, пополняет, оплачивает и отменяет заказ:
+
+```powershell
+python -m venv .venv
+.venv\Scripts\pip install -e ".[dev]"
+.venv\Scripts\python scripts\smoke.py
+```
+
+Ожидаемый конец вывода:
+
+```
+OK   200 GET  /v1/wallet
+OK       balance 10000, last_seq 3
+         history: [(3, 'refund', 8000), (2, 'debit', -8000), (1, 'topup', 10000)]
+SMOKE PASSED
+```
+
+Документация API (OpenAPI): http://127.0.0.1:8000/docs. Остановить: `docker compose --profile mock down` (добавьте `-v`, чтобы удалить данные).
+
+## 2. Основной сценарий вручную
+
+Кошельки создаются заранее, токены покупателей выпускает внешний сервис авторизации; для разработки обе операции есть в CLI:
+
+```powershell
+docker compose exec api python -m app.cli create-wallet --owner alice
+$TOKEN = docker compose exec -T api python -m app.cli issue-token --owner alice
+```
+
+| Шаг | Запрос | Что увидите |
+| --- | --- | --- |
+| 1. Пополнить | `POST /v1/topups` `{"amount_cents": 10000}` + `Idempotency-Key` | `201`, `status: pending`, `client_secret`. Повтор с тем же ключом → `200` и секрет того же PaymentIntent |
+| 2. Оплатить картой | В продакшене — Stripe.js. На моке: `POST :12111/control/payment_intents/{pi}/confirm` `{"client_secret": "...", "outcome": "succeed"}` (`pi` — часть секрета до `_secret_`) | Мок шлёт подписанный `payment_intent.succeeded` на `/webhooks/stripe` |
+| 3. Проверить | `GET /v1/topups/{id}`, `GET /v1/wallet` | `succeeded`, `balance_cents: 10000` |
+| 4. Заказ | `POST /v1/orders` `{"sku": "ebook-basic"}` + ключ | `201`, цена 8000 из серверного каталога ([app/catalog.py](app/catalog.py)) |
+| 5. Оплата | `POST /v1/orders/{id}/pay` + ключ | `200 paid`, `effect_seq`, баланс 2000 |
+| 6. Отмена | `POST /v1/orders/{id}/cancel` + ключ | `200 refunded`, баланс 10000 |
+| 7. История | `GET /v1/wallet/entries`, `GET /v1/orders/{id}` | `topup +10000`, `debit −8000`, `refund +8000` |
+
+Пример на curl (Windows: `curl.exe`):
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/v1/topups \
+  -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: $(uuidgen)" \
+  -H "Content-Type: application/json" -d '{"amount_cents": 10000}'
+```
+
+Управление моком для ручных экспериментов: `POST /control/webhooks {"mode": "suppress"}` (терять вебхуки), `POST /control/faults {"fail_next_create": "lose_response" | "unavailable" | "reject"}`, `GET /control/events`, `POST /control/events/{id}/redeliver {"new_id": true}`, `POST /control/payment_intents/{pi}/finish_processing`. Потерянный вебхук закрывается сверкой: `POST /internal/topups/{id}/reconcile` с `Authorization: Bearer <SERVICE_TOKEN>`.
+
+## 3. Запуск с реальными тестовыми ключами Stripe
+
+> Этот путь использует тот же код шлюза ([app/payments/stripe_gateway.py](app/payments/stripe_gateway.py)), что и compose с моком (мок говорит на том же HTTP-протоколе, что Stripe SDK). Автотестами против настоящего Stripe он не прогонялся — нужны ваши `sk_test_` ключи.
+
+1. Установите [Stripe CLI](https://docs.stripe.com/stripe-cli) и выполните `stripe login`.
+2. Запустите пересылку вебхуков и скопируйте выданный `whsec_...`:
+   ```powershell
+   stripe listen --forward-to 127.0.0.1:8000/webhooks/stripe --events payment_intent.created,payment_intent.processing,payment_intent.succeeded,payment_intent.payment_failed,payment_intent.canceled
+   ```
+3. Создайте `.env` из `.env.example` и задайте:
+   ```ini
+   STRIPE_API_KEY=sk_test_...        # только тестовый ключ: livemode-платёж сервис считает несоответствием
+   STRIPE_WEBHOOK_SECRET=whsec_...   # из stripe listen
+   STRIPE_API_BASE=                  # пусто = api.stripe.com (для CLI на хосте)
+   CONTAINER_STRIPE_API_BASE=        # пусто = api.stripe.com (для контейнеров)
+   ```
+4. Поднимите стек без профиля мока: `docker compose up -d --build`.
+5. Создайте пополнение (раздел 2, шаг 1), затем подтвердите PaymentIntent тестовой картой — без фронтенда это делается со стороны сервера:
+   ```powershell
+   stripe payment_intents confirm pi_... --payment-method pm_card_visa
+   ```
+   Отказ карты: `pm_card_chargeDeclined`. Через несколько секунд `GET /v1/topups/{id}` покажет `succeeded`, баланс вырастет.
+
+## 4. Тесты
+
+```powershell
+docker compose up -d db                      # нужен только PostgreSQL
+.venv\Scripts\python -m pytest               # ~20 с, 71 тест
+.venv\Scripts\python -m ruff check .
+```
+
+- Тесты **сами создают** отдельную БД `wallet_test` (`DROP ... WITH (FORCE)` + `CREATE`) и накатывают на неё миграции Alembic. Основная БД `wallet` не затрагивается. Другой адрес — переменная `TEST_DATABASE_URL`.
+- Используйте `127.0.0.1`, а не `localhost`: на Windows `localhost` сначала пробует `::1`, Docker слушает только IPv4, и каждое новое соединение ждёт ~2 с.
+- Приложение работает в том же процессе (ASGI), а у каждого запроса своя `AsyncSession` и своё соединение из пула — гонки идут на настоящих блокировках PostgreSQL. Мок Stripe тоже в процессе; его подписанные вебхуки проходят через реальный маршрут `/webhooks/stripe` и проверку подписи.
+
+**После каждого теста** автоматически ([tests/conftest.py](tests/conftest.py), [tests/support/invariants.py](tests/support/invariants.py)), в одном снимке `REPEATABLE READ`:
+
+- `balance_cents = SUM(delta_cents)` и баланс неотрицателен для каждого кошелька;
+- проводки пронумерованы `1..last_seq` без пропусков;
+- у `succeeded` ровно одно зачисление на сумму пополнения, у `pending`/`failed` — ни одного; проводки принадлежат своему кошельку;
+- набор проводок и версия каждого заказа соответствуют автомату (`created` — пусто, `paid` — один `debit`, `cancelled` — `debit`, затем `refund`, суммы равны цене);
+- сохранённые результаты команд ссылаются на проводку нужного вида;
+- ни одна транзакция не перезапускалась из-за взаимоблокировки, ошибки сериализации или таймаута блокировки — даже успешный автоповтор считается провалом.
+
+| Файл | Что проверяет |
+| --- | --- |
+| [test_orders_race.py](tests/test_orders_race.py) | $100 против двух заказов по $80 — детерминированно в обоих порядках и 15 свободных гонок; `pay + cancel` во всех трёх исходах таблицы и свободная гонка; повтор оплаты против первой отмены; `cancel + fulfill`; удержание одного кошелька не тормозит другой; всплеск из 64 + 32 параллельных запросов на 4 кошелька |
+| [test_orders_idempotency.py](tests/test_orders_idempotency.py) | Повторы с одного и двух устройств, потеря ответа (повтор воспроизводит результат со свежим снимком), двойная отмена и трата возвращённых денег, `409 idempotency_conflict`, чужой заказ → `404` до проверки ключа, старый отказ воспроизводится, новый ключ после пополнения проходит |
+| [test_topups.py](tests/test_topups.py) | Секрет только после привязки, валидация сумм без округления, закрытие страницы и три пополнения (сценарий раздела 5), отказ карты и повтор другой картой, `processing`, недоступность и окончательный отказ Stripe, отмена непривязанного пополнения, отмена в гонке с подтверждением, пагинация и владение |
+| [test_webhooks.py](tests/test_webhooks.py) | Неверная/чужая/устаревшая/отсутствующая подпись → `400` без изменений; дубликаты, событие с новым ID, параллельная сверка и старое `payment_failed` — одно зачисление; устаревшие события; подписанные, но несовпадающие события (сумма, `amount_received`, валюта, `livemode`, чужой PaymentIntent) — без денег; `payment_intent.created` восстанавливает привязку |
+| [test_reconcile.py](tests/test_reconcile.py) | Потерянный вебхук, `processing` без вебхуков, потерянный ответ создания (повтор с тем же ключом Stripe), окно 24 ч (`provider_unbound` без повторного создания), пакетная сверка как в CLI |
+| [test_ledger_immutability.py](tests/test_ledger_immutability.py) | Триггер отклоняет `UPDATE`/`DELETE` журнала; БД отклоняет второе зачисление и отрицательный баланс; падение процесса после вставки проводки до коммита (в оплате и во вебхуке) не оставляет следов, повтор с тем же ключом или событием применяет эффект один раз |
+
+## 5. Показательная проверка: $100 и два заказа по $80
+
+**Реалистичная проблема.** Покупатель с балансом $100 жмёт «Оплатить» на двух заказах по $80 с телефона и с ноутбука почти одновременно. Наивная реализация «прочитать баланс → проверить → списать» в двух параллельных транзакциях пропускает обе оплаты: обе прочитали $100.
+
+**Тест** [`test_two_80_orders_against_100_deterministic`](tests/test_orders_race.py) воспроизводит именно эту гонку, причём детерминированно, а не «повезёт — не повезёт»:
+
+1. Пополняет кошелёк на 10 000 центов через полный путь Stripe (PaymentIntent → подтверждение → подписанный вебхук), создаёт два заказа по 8 000.
+2. Запускает оплату заказа A и **останавливает её транзакцию сразу после `SELECT … FOR UPDATE` кошелька** (тестовая точка синхронизации, [tests/support/sync.py](tests/support/sync.py)), запоминая PID её бэкенда.
+3. Запускает оплату заказа B и через `pg_blocking_pids` **доказывает, что PostgreSQL держит B в ожидании блокировки, захваченной A**.
+4. Отпускает A, дожидается обоих ответов и проверяет: A — `200 paid`; B — `409 insufficient_funds` с балансом 2 000 в снимке; заказ B остался `created`; в журнале ровно один `debit −8000`, и он у A; затем общая проверка инвариантов.
+5. Параметр `[B]` повторяет всё в обратном порядке — побеждает B. Отдельный тест `..._free_race` 15 раз запускает обе оплаты за общим барьером без назначенного победителя.
+
+```powershell
+.venv\Scripts\python -m pytest tests/test_orders_race.py -k two_80 -v
+```
+
+```
+tests/test_orders_race.py::test_two_80_orders_against_100_deterministic[A] PASSED
+tests/test_orders_race.py::test_two_80_orders_against_100_deterministic[B] PASSED
+tests/test_orders_race.py::test_two_80_orders_against_100_free_race PASSED
+```
+
+**Доказательство, что тест ловит ошибку.** Мутация «убрать `FOR UPDATE`» (функция `_locked` в [app/services/locking.py](app/services/locking.py) делает обычный `SELECT`) роняет оба детерминированных теста и оба детерминированных `pay + cancel`:
+
+```
+AssertionError: expected 1 backend(s) blocked by pid 8680, got []
+FAILED tests/test_orders_race.py::test_two_80_orders_against_100_deterministic[A]
+FAILED tests/test_orders_race.py::test_two_80_orders_against_100_deterministic[B]
+```
+
+Свободная гонка при этой мутации остаётся зелёной — и это тоже показательно: двойное списание всё равно не проходит, потому что срабатывает второй рубеж защиты. Обе транзакции пытаются вставить проводку с одним и тем же `(wallet_id, seq = last_seq + 1)`, вторая получает конфликт первичного ключа, транзакция целиком перезапускается, перечитывает баланс и отказывает. Поэтому порядок блокировок доказывается именно детерминированным тестом через `pg_blocking_pids`, а уникальные индексы журнала и `CHECK (balance_cents >= 0)` — страховка на случай ошибки в коде.
+
+Стабильность: весь набор прогнан 2 раза подряд (71/71), файлы с гонками, идемпотентностью и вебхуками — ещё 5 раз подряд (40/40 каждый раз).
+
+## 6. Ключевые решения
+
+- **Один порядок блокировок для всех путей** ([app/services/locking.py](app/services/locking.py)): строка кошелька `FOR UPDATE` → одна строка заказа или пополнения → результат команды или событие. В транзакции нет второго кошелька или заказа, поэтому нет цикла ожидания. `READ COMMITTED` достаточно: после ожидания `FOR UPDATE` возвращает актуальную строку (`populate_existing` обходит кэш ORM).
+- **Журнал append-only с номером проводки** ([app/services/ledger.py](app/services/ledger.py)): `seq = last_seq + 1`, баланс хранится в кошельке и меняется в той же транзакции. Частичные уникальные индексы не дают второго `topup` на пополнение и второго `debit`/`refund` на заказ. `UPDATE`/`DELETE` отклоняет триггер.
+- **Идемпотентность через сохранённый результат** ([app/services/orders.py](app/services/orders.py)): `order_commands` хранит HTTP-код, `result_code` и `effect_seq` команды `pay`/`cancel` в той же транзакции, что и эффект. Повтор с ключом воспроизводит результат, а снимок заказа и баланса читается заново — запоздалый ответ «оплачено» не скрывает последующий возврат.
+- **Stripe только вне транзакций, результат — одной функцией** ([app/services/topups.py](app/services/topups.py)): `apply_intent` — единственное место, где пополнение выходит из `pending`. Через неё идут вебхук, `reconcile`, повтор `POST /v1/topups` и `/cancel`. Переходы только `pending → конечный`, поэтому порядок событий неважен.
+- **Секрет выдаётся только для привязанного PaymentIntent.** Отсюда: непривязанное пополнение никто не мог оплатить, и его можно безопасно закрыть (`/cancel`, окно 24 ч ключей Stripe → `provider_unbound`).
+- **Вебхук синхронный**: подпись проверяется по исходным байтам, состояние берётся из подписанного `data.object`, всё применяется в одной транзакции вместе с записью в `stripe_events` (дедупликация и аудит). `204` означает «зафиксировано»; ошибка БД → `5xx`, и Stripe повторит доставку.
+- **Ответ Stripe делится на два вида** ([app/payments/gateway.py](app/payments/gateway.py)): точный отказ (400/402/404) меняет состояние, всё остальное (сеть, 5xx, 429, ошибки ключа) считается «исход неизвестен» — состояние не меняется, повтор с тем же ключом. Автоповторы SDK выключены.
+- **Мок Stripe — одно ядро, два транспорта** ([stripe_mock/](stripe_mock)): HTTP-сервер для compose (совместим с stripe-python) и шлюз в процессе для тестов.
+
+Упрощения относительно полной версии и чем за них платим — таблица в [docs/architecture.md](docs/architecture.md#упрощения-для-тестового-задания).
+
+## 7. Допущения и известные ограничения
+
+**Допущения**
+
+- У покупателя один заранее созданный кошелёк в USD (`create-wallet`). Владелец — `sub` проверенного HS256-токена; токены выпускает внешний сервис, `issue-token` — только для разработки.
+- Цена фиксируется при создании заказа из серверного каталога. Оплата и возврат всегда полные; возврат идёт в кошелёк, не на карту.
+- Выдача товара — переход заказа в `fulfilled` в этой же БД (`/internal/orders/{id}/fulfill`, служебный токен).
+- Только тестовый режим Stripe: PaymentIntent с `livemode: true` считается несоответствием.
+
+**Ограничения**
+
+- **Нет фонового планировщика.** Потерянный вебхук закрывается только сверкой: `python -m app.cli reconcile --older-than 15m` нужно повесить на cron (или вызывать `/internal/topups/{id}/reconcile`). До сверки пополнение видно как `pending`.
+- **`POST /v1/topups` ждёт ответа Stripe** (таймаут 10 с). При сбое Stripe клиент получает `503` и повторяет запрос с тем же ключом.
+- **Нет отдельной роли БД для журнала**: приложение и Alembic работают под одним пользователем, триггер может отключить владелец схемы. В продакшене нужна роль только с `SELECT, INSERT` на `ledger_entries`.
+- **Несоответствия требуют ручного разбора.** События с неизвестным пополнением, чужой суммой или противоречивым итогом записываются в `stripe_events` с `outcome = 'mismatch'` и логируются на уровне `ERROR`; оповещений нет.
+- **Наблюдаемость минимальная**: текстовые логи `время уровень логгер сообщение` в stdout, заголовок `X-Request-ID` в ответе (в строки логов не прокидывается), нет метрик и rate limiting.
+- **Мок покрывает только используемое подмножество Stripe** (PaymentIntent: create/retrieve/cancel, confirm, `processing`, отказ карты). 3-D Secure (`requires_action`) отдельно не моделируется: для сервиса это обычное незавершённое состояние.
+- **Путь с реальным Stripe не покрыт автотестами** (раздел 3).
+- Нет частичных возвратов, вывода денег, споров по картам, нескольких валют.
+
+## 8. Структура проекта и конфигурация
+
+```
+app/
+  main.py              # create_app(): lifespan, обработчики ошибок, роутеры
+  config.py            # настройки из окружения (pydantic-settings)
+  db.py                # пул, транзакция с перезапуском (40P01/40001/23505), снимок для чтения
+  models.py            # таблицы и ограничения (раздел 1 docs/architecture.md)
+  auth.py              # HS256-токены покупателей, служебный токен
+  catalog.py, schemas.py, errors.py
+  api/                 # wallet, topups, orders, internal, webhooks
+  services/            # locking, ledger, orders, topups, wallet, pages
+  payments/            # контракт шлюза и реализация на stripe-python v17
+  cli.py               # reconcile, create-wallet, issue-token
+stripe_mock/           # core (состояние и события), server (HTTP), gateway (в процессе)
+migrations/            # Alembic; 0001_initial — схема, частичные индексы, триггер журнала
+tests/                 # интеграционные и конкурентные тесты; support/ — барьеры, инварианты, клиент
+scripts/smoke.py       # основной сценарий против compose-стека
+docs/architecture.md   # проектирование
+```
+
+| Переменная | Назначение | По умолчанию |
+| --- | --- | --- |
+| `DATABASE_URL` | `postgresql+asyncpg://…` для приложения и Alembic | строится из `POSTGRES_*` |
+| `STRIPE_API_KEY` | только `sk_test_…` | `sk_test_mock` |
+| `STRIPE_WEBHOOK_SECRET` | секрет подписи вебхуков (`whsec_…`) | `whsec_dev_only` |
+| `STRIPE_API_BASE` / `CONTAINER_STRIPE_API_BASE` | адрес Stripe API для хоста / контейнеров; пусто — `api.stripe.com` | мок `http://stripe-mock:12111` |
+| `JWT_SECRET` | HS256, не короче 32 байт (проверяется при старте) | dev-заглушка |
+| `SERVICE_TOKEN` | токен для `/internal/*` | `dev-only-service-token` |
+| `DB_LOCK_TIMEOUT_MS`, `DB_STATEMENT_TIMEOUT_MS`, `DB_POOL_SIZE`, `TX_RETRY_ATTEMPTS` | ограничения очереди при всплесках | 5000, 15000, 10, 3 |
+| `TEST_DATABASE_URL` | БД для тестов (пересоздаётся) | `…@127.0.0.1:5432/wallet_test` |
+
+## 9. Эксплуатация
+
+- **Миграции**: сервис `migrate` выполняет `alembic upgrade head` перед стартом `api`. Новая миграция: `alembic revision -m "..."` (шаблон в `migrations/script.py.mako`), затем `alembic check` должен сказать «No new upgrade operations detected».
+- **Сверка**: `docker compose exec api python -m app.cli reconcile --older-than 15m` — печатает `topup_id статус`, код выхода 1, если Stripe был недоступен.
+- **Что смотреть при разборе**: `stripe_events` (`outcome = 'mismatch'`), `topups` в `pending` старше порога сверки, `failure_code` пополнений, логи `wallet.topups` уровня `WARNING`/`ERROR`. Секреты, токены и данные карт в логи не пишутся.
+- **Ответы `503`**: `provider_unavailable` (Stripe не ответил) и `database_busy` (таймаут блокировки или исчерпаны перезапуски) — клиент повторяет запрос с тем же `Idempotency-Key`.
+
+## 10. Логи сессий агента (`agent_sessions/`)
+
+> Заглушка: раздел заполняется после выгрузки логов в `agent_sessions/`.
+
+| Файл | Этап | Содержание |
+| --- | --- | --- |
+| _TBD_ | Проектирование и упрощение скоупа | — |
+| _TBD_ | Этап 1: инфраструктура, модели, миграция | — |
+| _TBD_ | Этап 2: сервисы, API, мок Stripe | — |
+| _TBD_ | Этап 3: тесты и README | — |

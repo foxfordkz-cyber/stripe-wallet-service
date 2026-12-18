@@ -1,0 +1,105 @@
+"""reconcile: closing lost webhooks and lost create responses without a background worker."""
+
+import uuid
+from datetime import timedelta
+
+import pytest
+from sqlalchemy import text
+
+from app.cli import duration
+from tests.conftest import MakeCustomer, Stack
+from tests.support.customer import Customer
+from tests.support.events import event_rows, find_event, intents_for_topup, post_event, topup_row
+
+
+async def reconcile(stack: Stack, topup_id: str) -> dict:
+    r = await stack.http.post(f"/internal/topups/{topup_id}/reconcile", headers=stack.service)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+async def test_lost_success_webhook_is_closed_by_reconcile(stack: Stack, customer: Customer) -> None:
+    stack.stripe.webhook_mode = "suppress"
+    created = (await customer.create_topup(6_000)).json()
+    intent_id = await customer.confirm(created, "succeed")
+    assert (await customer.topup(created["id"]))["status"] == "pending"
+
+    assert (await reconcile(stack, created["id"]))["status"] == "succeeded"
+    assert await customer.balance() == 6_000
+
+    # The webhook shows up late: acknowledged, no second credit.
+    late = find_event(stack.stripe, intent_id, "payment_intent.succeeded")
+    assert (await post_event(stack.http, late)).status_code == 204
+    assert [r[2] for r in await event_rows(stack.engine, intent_id) if r[0] == late["id"]] == ["ignored"]
+    assert await customer.balance() == 6_000
+    assert (await reconcile(stack, created["id"]))["status"] == "succeeded"  # terminal: unchanged
+
+
+async def test_reconcile_after_processing_with_lost_webhooks(stack: Stack, customer: Customer) -> None:
+    stack.stripe.webhook_mode = "suppress"
+    created = (await customer.create_topup(2_500)).json()
+    intent_id = await customer.confirm(created, "processing")
+    assert (await reconcile(stack, created["id"]))["status"] == "pending"
+    stack.stripe.finish_processing(intent_id, "succeed")
+    assert (await reconcile(stack, created["id"]))["status"] == "succeeded"
+    assert await customer.balance() == 2_500
+
+
+async def test_lost_create_response_and_no_webhook_reconcile_recreates_with_same_key(stack: Stack, customer: Customer) -> None:
+    stack.stripe.webhook_mode = "suppress"
+    stack.stripe.fail_next_create = "lose_response"
+    assert (await customer.create_topup(3_000)).status_code == 503
+    topup_id = (await customer.http.get("/v1/topups", headers=customer.auth)).json()["items"][0]["id"]
+    assert (await topup_row(stack.engine, topup_id))["stripe_payment_intent_id"] is None
+
+    assert (await reconcile(stack, topup_id))["status"] == "pending"
+    (intent,) = intents_for_topup(stack.stripe, topup_id)  # same Stripe key: still one intent
+    assert (await topup_row(stack.engine, topup_id))["stripe_payment_intent_id"] == intent["id"]
+
+
+async def test_unbound_topup_past_the_key_window_fails_without_recreating(stack: Stack, customer: Customer) -> None:
+    stack.stripe.webhook_mode = "suppress"
+    stack.stripe.fail_next_create = "lose_response"
+    key = str(uuid.uuid4())
+    assert (await customer.create_topup(3_000, key)).status_code == 503
+    topup_id = (await customer.http.get("/v1/topups", headers=customer.auth)).json()["items"][0]["id"]
+    async with stack.engine.begin() as conn:
+        await conn.execute(text("UPDATE topups SET created_at = now() - interval '25 hours' WHERE id = :id"), {"id": topup_id})
+
+    result = await reconcile(stack, topup_id)
+    assert (result["status"], result["failure_code"]) == ("failed", "provider_unbound")
+    assert len(intents_for_topup(stack.stripe, topup_id)) == 1  # the lost one only, no blind re-create
+    repeat = await customer.create_topup(3_000, key)
+    assert (repeat.status_code, repeat.json()["status"], repeat.json()["client_secret"]) == (200, "failed", None)
+
+
+async def test_reconcile_pending_batch_like_the_cli(stack: Stack, make_customer: MakeCustomer) -> None:
+    customer = await make_customer()
+    stack.stripe.webhook_mode = "suppress"
+    paid = (await customer.create_topup(1_000)).json()
+    await customer.confirm(paid, "succeed")
+    declined = (await customer.create_topup(1_100)).json()
+    await customer.confirm(declined, "decline")
+    untouched = (await customer.create_topup(1_200)).json()
+    fresh = (await customer.create_topup(1_300)).json()
+    async with stack.engine.begin() as conn:
+        await conn.execute(
+            text("UPDATE topups SET created_at = now() - interval '20 minutes' WHERE id = ANY(:ids)"),
+            {"ids": [uuid.UUID(t["id"]) for t in (paid, declined, untouched)]},
+        )
+
+    results = dict(await stack.services.topups.reconcile_pending(duration("15m")))
+    mine = {str(k): v for k, v in results.items() if str(k) in {paid["id"], declined["id"], untouched["id"], fresh["id"]}}
+    assert mine == {paid["id"]: "succeeded", declined["id"]: "pending", untouched["id"]: "pending"}
+    assert (await customer.topup(declined["id"]))["failure_code"] == "generic_decline"
+    assert await customer.balance() == 1_000
+
+
+async def test_reconcile_unknown_topup_is_404(stack: Stack) -> None:
+    r = await stack.http.post(f"/internal/topups/{uuid.uuid4()}/reconcile", headers=stack.service)
+    assert (r.status_code, r.json()["error"]["code"]) == (404, "topup_not_found")
+
+
+@pytest.mark.parametrize(("raw", "expected"), [("15m", timedelta(minutes=15)), ("2h", timedelta(hours=2)), ("0s", timedelta())])
+def test_cli_duration_parser(raw: str, expected: timedelta) -> None:
+    assert duration(raw) == expected

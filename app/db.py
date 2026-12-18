@@ -69,6 +69,8 @@ class Database:
         )
         # autoflush off: nothing is written implicitly before the explicit row locks are taken.
         self.sessionmaker = async_sessionmaker(self.engine, expire_on_commit=False, autoflush=False)
+        # SQLSTATEs that forced a re-run or a 503; tests treat any lock-related entry as a failure.
+        self.retry_log: list[str] = []
 
     async def dispose(self) -> None:
         await self.engine.dispose()
@@ -81,6 +83,8 @@ class Database:
                     return await fn(session)
             except DBAPIError as exc:
                 code = sqlstate(exc)
+                if code in RERUN or code in BUSY:
+                    self.retry_log.append(code or "")
                 if code in RERUN and attempt < attempts:
                     await asyncio.sleep(random.uniform(0.005, 0.05) * attempt)
                     continue

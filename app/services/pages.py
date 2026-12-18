@@ -12,6 +12,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.errors import InvalidRequest
 from app.models import LedgerEntry
 
+_BIGINT_MAX = 2**63 - 1
+
 
 def utcnow() -> datetime:
     return datetime.now(UTC)
@@ -35,8 +37,13 @@ async def page_by_created(
     if cursor:
         try:
             created_raw, id_raw = _decode(cursor).split("|", 1)
-            key = (datetime.fromisoformat(created_raw), uuid.UUID(id_raw))
-        except ValueError:
+            created = datetime.fromisoformat(created_raw)
+            if created.tzinfo is None:
+                raise ValueError("cursor time has no offset")
+            # Normalising to UTC rejects edge values (e.g. 9999-12-31T23:59-14:00) that the
+            # database driver could not encode.
+            key = (created.astimezone(UTC), uuid.UUID(id_raw))
+        except (ValueError, OverflowError):
             raise InvalidRequest("invalid cursor", code="invalid_cursor") from None
         stmt = stmt.where(tuple_(model.created_at, model.id) < tuple_(*key))
     stmt = stmt.order_by(model.created_at.desc(), model.id.desc()).limit(limit + 1)
@@ -54,6 +61,8 @@ async def page_entries(
     if cursor:
         try:
             before = int(_decode(cursor))
+            if not 0 < before <= _BIGINT_MAX:
+                raise ValueError("seq out of range")
         except ValueError:
             raise InvalidRequest("invalid cursor", code="invalid_cursor") from None
         stmt = stmt.where(LedgerEntry.seq < before)

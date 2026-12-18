@@ -7,6 +7,7 @@ jitter; lock/statement timeouts and exhausted retries surface as `DatabaseBusy` 
 """
 
 import asyncio
+import collections
 import random
 from collections.abc import Awaitable, Callable
 from typing import TypeVar
@@ -70,7 +71,8 @@ class Database:
         # autoflush off: nothing is written implicitly before the explicit row locks are taken.
         self.sessionmaker = async_sessionmaker(self.engine, expire_on_commit=False, autoflush=False)
         # SQLSTATEs that forced a re-run or a 503; tests treat any lock-related entry as a failure.
-        self.retry_log: list[str] = []
+        # Bounded: lives on the Database singleton for the whole process. Read by tests.
+        self.retry_log: collections.deque[str] = collections.deque(maxlen=1000)
 
     async def dispose(self) -> None:
         await self.engine.dispose()

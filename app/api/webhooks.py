@@ -22,5 +22,5 @@ async def stripe_webhook(request: Request, svc: Svc) -> Response:
     # Applied synchronously: 204 means the result is committed. A database error propagates as
     # 5xx so that Stripe redelivers the same event.
     outcome = await svc.topups.handle_event(event)
-    log.info("stripe event event_id=%s type=%s outcome=%s", event.get("id"), event["type"], outcome)
+    log.info("stripe event event_id=%s type=%s outcome=%s", event.get("id"), event.get("type"), outcome)
     return Response(status_code=204)

@@ -147,3 +147,9 @@ async def test_created_event_binds_intent_when_create_response_is_lost(stack: St
     await stack.stripe.drain()
     assert (await customer.topup(topup_id))["status"] == "succeeded"
     assert len(intents_for_topup(stack.stripe, topup_id)) == 1
+
+
+async def test_event_without_type_is_unhandled_not_a_crash(stack: Stack) -> None:
+    assert await stack.services.topups.handle_event({"id": "evt_no_type", "data": {}}) == "unhandled"
+    r = await post_event(stack.http, {"id": "evt_no_type", "data": {}})  # signed, but not an event
+    assert (r.status_code, r.json()["error"]["code"]) == (400, "invalid_signature")

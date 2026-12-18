@@ -41,6 +41,14 @@ python -m venv .venv
 .venv\Scripts\python scripts\smoke.py
 ```
 
+macOS / Linux:
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -e ".[dev]"
+.venv/bin/python scripts/smoke.py
+```
+
 Ожидаемый конец вывода:
 
 ```
@@ -59,6 +67,13 @@ SMOKE PASSED
 ```powershell
 docker compose exec api python -m app.cli create-wallet --owner alice
 $TOKEN = docker compose exec -T api python -m app.cli issue-token --owner alice
+```
+
+macOS / Linux:
+
+```bash
+docker compose exec api python -m app.cli create-wallet --owner alice
+TOKEN=$(docker compose exec -T api python -m app.cli issue-token --owner alice)
 ```
 
 | Шаг | Запрос | Что увидите |
@@ -96,7 +111,10 @@ curl -s -X POST http://127.0.0.1:8000/v1/topups \
    STRIPE_WEBHOOK_SECRET=whsec_...   # из stripe listen
    STRIPE_API_BASE=                  # пусто = api.stripe.com (для CLI на хосте)
    CONTAINER_STRIPE_API_BASE=        # пусто = api.stripe.com (для контейнеров)
+   JWT_SECRET=<не короче 32 байт>     # например: python -c "import secrets; print(secrets.token_urlsafe(48))"
+   SERVICE_TOKEN=<случайная строка>
    ```
+   С реальным Stripe сервис не стартует, если какой-то из секретов остался dev-заглушкой из `docker-compose.yml`: они публичны, и с ними любой может выпустить токен покупателя или вызвать `/internal/*`.
 4. Поднимите стек без профиля мока: `docker compose up -d --build`.
 5. Создайте пополнение (раздел 2, шаг 1), затем подтвердите PaymentIntent тестовой картой — без фронтенда это делается со стороны сервера:
    ```powershell
@@ -108,8 +126,16 @@ curl -s -X POST http://127.0.0.1:8000/v1/topups \
 
 ```powershell
 docker compose up -d db                      # нужен только PostgreSQL
-.venv\Scripts\python -m pytest               # ~20 с, 71 тест
+.venv\Scripts\python -m pytest               # ~25 с, 110 тестов
 .venv\Scripts\python -m ruff check .
+```
+
+macOS / Linux:
+
+```bash
+docker compose up -d db
+.venv/bin/pytest
+.venv/bin/ruff check .
 ```
 
 - Тесты **сами создают** отдельную БД `wallet_test` (`DROP ... WITH (FORCE)` + `CREATE`) и накатывают на неё миграции Alembic. Основная БД `wallet` не затрагивается. Другой адрес — переменная `TEST_DATABASE_URL`.
@@ -133,6 +159,7 @@ docker compose up -d db                      # нужен только PostgreSQ
 | [test_webhooks.py](tests/test_webhooks.py) | Неверная/чужая/устаревшая/отсутствующая подпись → `400` без изменений; дубликаты, событие с новым ID, параллельная сверка и старое `payment_failed` — одно зачисление; устаревшие события; подписанные, но несовпадающие события (сумма, `amount_received`, валюта, `livemode`, чужой PaymentIntent) — без денег; `payment_intent.created` восстанавливает привязку |
 | [test_reconcile.py](tests/test_reconcile.py) | Потерянный вебхук, `processing` без вебхуков, потерянный ответ создания (повтор с тем же ключом Stripe), окно 24 ч (`provider_unbound` без повторного создания), пакетная сверка как в CLI |
 | [test_ledger_immutability.py](tests/test_ledger_immutability.py) | Триггер отклоняет `UPDATE`/`DELETE` журнала; БД отклоняет второе зачисление и отрицательный баланс; падение процесса после вставки проводки до коммита (в оплате и во вебхуке) не оставляет следов, повтор с тем же ключом или событием применяет эффект один раз |
+| [test_security.py](tests/test_security.py) | Изоляция кошельков (чужие заказы и пополнения → `404`, чужой курсор пуст), подписи по сырым байтам, точный служебный токен для `/internal/*`, отсутствие `/control/*` в API, отказ стартовать с пустыми или dev-секретами при реальном Stripe, секреты не попадают в логи и тела ошибок, `no-store`, битые курсоры → `422`, граничные суммы |
 
 ## 5. Показательная проверка: $100 и два заказа по $80
 
@@ -150,6 +177,8 @@ docker compose up -d db                      # нужен только PostgreSQ
 .venv\Scripts\python -m pytest tests/test_orders_race.py -k two_80 -v
 ```
 
+macOS / Linux: `.venv/bin/pytest tests/test_orders_race.py -k two_80 -v`
+
 ```
 tests/test_orders_race.py::test_two_80_orders_against_100_deterministic[A] PASSED
 tests/test_orders_race.py::test_two_80_orders_against_100_deterministic[B] PASSED
@@ -166,7 +195,7 @@ FAILED tests/test_orders_race.py::test_two_80_orders_against_100_deterministic[B
 
 Свободная гонка при этой мутации остаётся зелёной — и это тоже показательно: двойное списание всё равно не проходит, потому что срабатывает второй рубеж защиты. Обе транзакции пытаются вставить проводку с одним и тем же `(wallet_id, seq = last_seq + 1)`, вторая получает конфликт первичного ключа, транзакция целиком перезапускается, перечитывает баланс и отказывает. Поэтому порядок блокировок доказывается именно детерминированным тестом через `pg_blocking_pids`, а уникальные индексы журнала и `CHECK (balance_cents >= 0)` — страховка на случай ошибки в коде.
 
-Стабильность: весь набор прогнан 2 раза подряд (71/71), файлы с гонками, идемпотентностью и вебхуками — ещё 5 раз подряд (40/40 каждый раз).
+Стабильность: весь набор прогнан 2 раза подряд (109/109), файлы с гонками, идемпотентностью и вебхуками — ещё 5 раз подряд (40/40 каждый раз).
 
 ## 6. Ключевые решения
 
@@ -194,6 +223,7 @@ FAILED tests/test_orders_race.py::test_two_80_orders_against_100_deterministic[B
 
 - **Нет фонового планировщика.** Потерянный вебхук закрывается только сверкой: `python -m app.cli reconcile --older-than 15m` нужно повесить на cron (или вызывать `/internal/topups/{id}/reconcile`). До сверки пополнение видно как `pending`.
 - **`POST /v1/topups` ждёт ответа Stripe** (таймаут 10 с). При сбое Stripe клиент получает `503` и повторяет запрос с тем же ключом.
+- **Dev-секреты в `docker-compose.yml` публичны.** С моком это допустимо; с реальным Stripe (`STRIPE_API_BASE` пуст) приложение отказывается стартовать с ними, а пустые `STRIPE_WEBHOOK_SECRET`/`SERVICE_TOKEN` не принимаются никогда.
 - **Нет отдельной роли БД для журнала**: приложение и Alembic работают под одним пользователем, триггер может отключить владелец схемы. В продакшене нужна роль только с `SELECT, INSERT` на `ledger_entries`.
 - **Несоответствия требуют ручного разбора.** События с неизвестным пополнением, чужой суммой или противоречивым итогом записываются в `stripe_events` с `outcome = 'mismatch'` и логируются на уровне `ERROR`; оповещений нет.
 - **Наблюдаемость минимальная**: текстовые логи `время уровень логгер сообщение` в stdout, заголовок `X-Request-ID` в ответе (в строки логов не прокидывается), нет метрик и rate limiting.

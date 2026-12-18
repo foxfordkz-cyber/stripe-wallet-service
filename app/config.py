@@ -1,14 +1,22 @@
 from datetime import timedelta
 from functools import lru_cache
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# Publicly known defaults from docker-compose.yml / .env.example: fine with the local mock only.
+DEV_PLACEHOLDERS = frozenset({
+    "whsec_dev_only",
+    "dev-only-jwt-secret-change-me-0123456789",
+    "dev-only-service-token",
+})
 
 
 class Settings(BaseSettings):
     """Process configuration from environment variables (and .env when run on the host)."""
 
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+    # hide_input_in_errors: a startup validation error must not print secret values.
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore", hide_input_in_errors=True)
 
     database_url: str
     db_pool_size: int = 10
@@ -41,6 +49,26 @@ class Settings(BaseSettings):
         if len(value.get_secret_value().encode()) < 32:
             raise ValueError("JWT_SECRET must be at least 32 bytes for HS256")
         return value
+
+    @field_validator("stripe_webhook_secret", "service_token")
+    @classmethod
+    def _not_empty(cls, value: SecretStr) -> SecretStr:
+        # An empty webhook secret makes signatures forgeable by anyone.
+        if not value.get_secret_value().strip():
+            raise ValueError("must not be empty")
+        return value
+
+    @model_validator(mode="after")
+    def _no_dev_secrets_with_real_stripe(self) -> "Settings":
+        if self.stripe_api_base is None:
+            leaked = [
+                name.upper()
+                for name in ("stripe_webhook_secret", "jwt_secret", "service_token")
+                if getattr(self, name).get_secret_value() in DEV_PLACEHOLDERS
+            ]
+            if leaked:
+                raise ValueError(f"dev-only placeholder values cannot be used with real Stripe: {', '.join(leaked)}")
+        return self
 
     @field_validator("stripe_api_base", mode="before")
     @classmethod

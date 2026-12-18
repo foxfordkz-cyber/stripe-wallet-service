@@ -210,7 +210,7 @@ class TopupService:
     async def handle_event(self, event: dict[str, Any]) -> str:
         """Apply a verified Stripe event synchronously. Returns the outcome
         (applied / ignored / mismatch / duplicate / unhandled)."""
-        event_type = event["type"]
+        event_type = event.get("type")
         if event_type not in HANDLED_EVENTS:
             return "unhandled"
         ref = EventRef(id=str(event.get("id", "")), type=event_type)

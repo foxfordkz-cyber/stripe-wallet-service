@@ -1,0 +1,97 @@
+"""Engine, sessions and the transaction runner.
+
+Every write runs through `run_transaction`: one fresh AsyncSession per attempt, one
+READ COMMITTED transaction, commit before the result is returned. A deadlock (40P01) or
+serialization failure (40001) retries the whole function with jitter; lock/statement
+timeouts and exhausted retries surface as `DatabaseBusy` (HTTP 503).
+"""
+
+import asyncio
+import random
+from collections.abc import Awaitable, Callable
+from typing import TypeVar
+
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
+
+from app.config import Settings
+
+T = TypeVar("T")
+
+DEADLOCK = "40P01"
+SERIALIZATION_FAILURE = "40001"
+LOCK_NOT_AVAILABLE = "55P03"  # lock_timeout
+QUERY_CANCELED = "57014"  # statement_timeout
+UNIQUE_VIOLATION = "23505"
+
+RETRYABLE = frozenset({DEADLOCK, SERIALIZATION_FAILURE})
+BUSY = RETRYABLE | {LOCK_NOT_AVAILABLE, QUERY_CANCELED}
+
+
+class DatabaseBusy(Exception):
+    """The database could not serve the transaction in time; the client may retry with the same key."""
+
+    def __init__(self, sqlstate: str) -> None:
+        super().__init__(f"database busy ({sqlstate})")
+        self.sqlstate = sqlstate
+
+
+def sqlstate(exc: BaseException) -> str | None:
+    """SQLSTATE of a DBAPIError raised through the asyncpg adapter, if any."""
+    orig = getattr(exc, "orig", None)
+    for candidate in (orig, getattr(orig, "__cause__", None)):
+        code = getattr(candidate, "sqlstate", None) or getattr(candidate, "pgcode", None)
+        if code:
+            return str(code)
+    return None
+
+
+class Database:
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.engine: AsyncEngine = create_async_engine(
+            settings.database_url,
+            pool_size=settings.db_pool_size,
+            max_overflow=settings.db_max_overflow,
+            pool_timeout=settings.db_pool_timeout_s,
+            pool_pre_ping=True,
+            connect_args={
+                "server_settings": {
+                    "application_name": "wallet-service",
+                    "lock_timeout": str(settings.db_lock_timeout_ms),
+                    "statement_timeout": str(settings.db_statement_timeout_ms),
+                }
+            },
+        )
+        # autoflush off: nothing is written implicitly before the explicit row locks are taken.
+        self.sessionmaker = async_sessionmaker(self.engine, expire_on_commit=False, autoflush=False)
+
+    async def dispose(self) -> None:
+        await self.engine.dispose()
+
+    async def run_transaction(self, fn: Callable[[AsyncSession], Awaitable[T]]) -> T:
+        attempts = max(1, self.settings.tx_retry_attempts)
+        for attempt in range(1, attempts + 1):
+            try:
+                async with self.sessionmaker() as session, session.begin():
+                    return await fn(session)
+            except DBAPIError as exc:
+                code = sqlstate(exc)
+                if code in RETRYABLE and attempt < attempts:
+                    await asyncio.sleep(random.uniform(0.005, 0.05) * attempt)
+                    continue
+                if code in BUSY:
+                    raise DatabaseBusy(code) from exc
+                raise
+        raise AssertionError("unreachable")
+
+    async def read_snapshot(self, fn: Callable[[AsyncSession], Awaitable[T]]) -> T:
+        """Run several reads against one consistent snapshot (REPEATABLE READ READ ONLY)."""
+        async with self.sessionmaker() as session:
+            await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+            await session.execute(text("SET TRANSACTION READ ONLY"))
+            try:
+                return await fn(session)
+            finally:
+                await session.rollback()

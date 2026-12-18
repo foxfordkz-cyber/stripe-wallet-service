@@ -4,4 +4,4 @@ __pycache__/
 venv/
 .env
 .pytest_cache/
-.DS_Store
+.DS_Store*.egg-info/

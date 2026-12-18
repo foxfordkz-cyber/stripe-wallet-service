@@ -1,0 +1,64 @@
+# Local stack. Defaults are dev-only values; override them in .env (see .env.example).
+#   docker compose --profile mock up --build   # API + PostgreSQL + Stripe mock
+#   docker compose up --build                  # API against real Stripe test mode (set STRIPE_* in .env)
+
+x-app-env: &app-env
+  DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-wallet}:${POSTGRES_PASSWORD:-wallet}@db:5432/${POSTGRES_DB:-wallet}
+  STRIPE_API_KEY: ${STRIPE_API_KEY:-sk_test_mock}
+  STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-whsec_dev_only}
+  # Unset -> the mock inside the compose network. Set to an empty value to use api.stripe.com.
+  # A separate name, because STRIPE_API_BASE in .env is the host-side URL.
+  STRIPE_API_BASE: ${CONTAINER_STRIPE_API_BASE-http://stripe-mock:12111}
+  JWT_SECRET: ${JWT_SECRET:-dev-only-jwt-secret-change-me}
+  SERVICE_TOKEN: ${SERVICE_TOKEN:-dev-only-service-token}
+
+services:
+  db:
+    image: postgres:17
+    mem_limit: 512m
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-wallet}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-wallet}
+      POSTGRES_DB: ${POSTGRES_DB:-wallet}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  migrate:
+    build: .
+    command: ["alembic", "upgrade", "head"]
+    mem_limit: 256m
+    environment: *app-env
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    build: .
+    mem_limit: 256m
+    environment: *app-env
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  stripe-mock:
+    profiles: ["mock"]
+    build: .
+    command: ["uvicorn", "stripe_mock.server:app", "--host", "0.0.0.0", "--port", "12111"]
+    mem_limit: 256m
+    environment:
+      MOCK_WEBHOOK_URL: http://api:8000/webhooks/stripe
+      MOCK_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-whsec_dev_only}
+    ports:
+      - "127.0.0.1:${STRIPE_MOCK_PORT:-12111}:12111"
+
+volumes:
+  pgdata:

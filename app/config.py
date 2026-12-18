@@ -35,6 +35,13 @@ class Settings(BaseSettings):
     page_size_default: int = Field(default=50, ge=1)
     page_size_max: int = Field(default=200, ge=1)
 
+    @field_validator("jwt_secret")
+    @classmethod
+    def _jwt_secret_long_enough(cls, value: SecretStr) -> SecretStr:
+        if len(value.get_secret_value().encode()) < 32:
+            raise ValueError("JWT_SECRET must be at least 32 bytes for HS256")
+        return value
+
     @field_validator("stripe_api_base", mode="before")
     @classmethod
     def _empty_base_means_stripe(cls, value: object) -> object:

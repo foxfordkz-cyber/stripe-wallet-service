@@ -9,7 +9,7 @@ x-app-env: &app-env
   # Unset -> the mock inside the compose network. Set to an empty value to use api.stripe.com.
   # A separate name, because STRIPE_API_BASE in .env is the host-side URL.
   STRIPE_API_BASE: ${CONTAINER_STRIPE_API_BASE-http://stripe-mock:12111}
-  JWT_SECRET: ${JWT_SECRET:-dev-only-jwt-secret-change-me}
+  JWT_SECRET: ${JWT_SECRET:-dev-only-jwt-secret-change-me-0123456789}
   SERVICE_TOKEN: ${SERVICE_TOKEN:-dev-only-service-token}
 
 services:

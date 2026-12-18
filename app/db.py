@@ -1,9 +1,9 @@
 """Engine, sessions and the transaction runner.
 
 Every write runs through `run_transaction`: one fresh AsyncSession per attempt, one
-READ COMMITTED transaction, commit before the result is returned. A deadlock (40P01) or
-serialization failure (40001) retries the whole function with jitter; lock/statement
-timeouts and exhausted retries surface as `DatabaseBusy` (HTTP 503).
+READ COMMITTED transaction, commit before the result is returned. A deadlock (40P01),
+serialization failure (40001) or unique conflict (23505) re-runs the whole function with
+jitter; lock/statement timeouts and exhausted retries surface as `DatabaseBusy` (HTTP 503).
 """
 
 import asyncio
@@ -27,6 +27,9 @@ UNIQUE_VIOLATION = "23505"
 
 RETRYABLE = frozenset({DEADLOCK, SERIALIZATION_FAILURE})
 BUSY = RETRYABLE | {LOCK_NOT_AVAILABLE, QUERY_CANCELED}
+# A unique conflict (e.g. on a ledger index) means another transaction already did the work:
+# roll back and re-run the whole function, which re-reads the state under locks.
+RERUN = RETRYABLE | {UNIQUE_VIOLATION}
 
 
 class DatabaseBusy(Exception):
@@ -78,7 +81,7 @@ class Database:
                     return await fn(session)
             except DBAPIError as exc:
                 code = sqlstate(exc)
-                if code in RETRYABLE and attempt < attempts:
+                if code in RERUN and attempt < attempts:
                     await asyncio.sleep(random.uniform(0.005, 0.05) * attempt)
                     continue
                 if code in BUSY:
@@ -88,10 +91,9 @@ class Database:
 
     async def read_snapshot(self, fn: Callable[[AsyncSession], Awaitable[T]]) -> T:
         """Run several reads against one consistent snapshot (REPEATABLE READ READ ONLY)."""
+        # Closing the session (not rollback()) ends the read-only transaction and detaches the
+        # loaded objects without expiring them, so callers can still read their attributes.
         async with self.sessionmaker() as session:
             await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
             await session.execute(text("SET TRANSACTION READ ONLY"))
-            try:
-                return await fn(session)
-            finally:
-                await session.rollback()
+            return await fn(session)

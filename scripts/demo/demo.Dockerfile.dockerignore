@@ -1,0 +1,11 @@
+# Used instead of the root .dockerignore when building demo.Dockerfile (that one excludes tests/).
+**
+!pyproject.toml
+!alembic.ini
+!migrations/**
+!app/**
+!stripe_mock/**
+!tests/**
+!scripts/demo/run_in_container.sh
+**/__pycache__
+**/*.py[cod]

@@ -25,7 +25,8 @@ async def ordered(stack: Stack, customer: Customer, operation: str, first, secon
     first_task = asyncio.create_task(first())
     pid = await gate.wait_locked()
     second_task = asyncio.create_task(second())
-    await wait_blocked_by(stack.engine, pid)
+    waiting = await wait_blocked_by(stack.engine, pid)
+    print(f"\n  pg_blocking_pids: backend(s) {waiting} wait for the wallet row lock held by backend {pid} ({operation})")
     gate.release.set()
     return await gather_all(first_task, second_task)
 
@@ -56,6 +57,7 @@ async def test_two_80_orders_against_100_deterministic(stack: Stack, customer: C
     assert await customer.balance() == 2_000
     debits = [e for e in await customer.entries() if e["kind"] == "debit"]
     assert [(d["order_id"], d["delta_cents"]) for d in debits] == [(first["id"], -8_000)]
+    print(f"  {winner} paid 8000, the other got 409 insufficient_funds; balance 2000, one debit; invariants checked next")
 
 
 async def test_two_80_orders_against_100_free_race(stack: Stack, make_customer: MakeCustomer) -> None:

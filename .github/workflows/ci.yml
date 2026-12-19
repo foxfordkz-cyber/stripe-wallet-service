@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install "ruff>=0.8"
+      - run: ruff check .
+
+  # PostgreSQL 17 + Python 3.12 in the same throwaway Compose stack a reviewer runs locally.
+  # Readiness: the db service has a pg_isready healthcheck and the tests wait for service_healthy;
+  # an unhealthy database fails the step.
+  transaction-guarantees:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: "$100 vs two $80 orders (pg_blocking_pids proof, invariants)"
+        timeout-minutes: 6
+        run: scripts/demo.sh
+      - name: Full test suite
+        timeout-minutes: 8
+        run: scripts/demo.sh --full

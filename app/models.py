@@ -128,7 +128,7 @@ class Topup(Base):
 
 
 class LedgerEntry(Base):
-    """Append-only: an UPDATE/DELETE trigger (migration 0001) rejects any change."""
+    """Append-only: UPDATE/DELETE/TRUNCATE triggers (migrations 0001, 0002) reject any mutation."""
 
     __tablename__ = "ledger_entries"
 

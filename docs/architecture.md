@@ -1,170 +1,233 @@
-# Цифровой кошелёк с пополнением через Stripe
+# Architecture: a digital wallet with top-ups through Stripe
 
-**Главная гарантия.** PostgreSQL фиксирует изменение баланса, статус заказа или пополнения и запись в истории одной транзакцией. Операции одного покупателя по очереди блокируют строку его кошелька. Операции разных покупателей могут идти параллельно.
+**Main guarantee.** PostgreSQL commits the balance change, the status of the order or top-up and the ledger entry in one transaction. Operations of one customer lock the wallet row one after another. Operations of different customers can run in parallel.
 
-При балансе 10 000 центов и двух заказах по 8 000 первая транзакция спишет 8 000. Вторая дождётся блокировки, увидит остаток 2 000 и отклонит оплату. В истории появится ровно одно списание.
+With a balance of 10,000 cents and two orders of 8,000, the first transaction takes 8,000. The second one waits for the lock, sees 2,000 and refuses. The ledger gets exactly one debit.
 
-## Границы сервиса
+Contents: [scope](#scope), [1. Data](#1-data-and-constraints), [2. Order states](#2-order-states), [3. Transactions](#3-transactions-and-idempotency), [4. API and top-ups](#4-http-api-and-top-ups), [5. Tests](#5-integration-tests), [6. Decisions](#6-key-decisions), [7. Limits](#7-assumptions-and-known-limits), [8. Layout](#8-project-layout).
 
-- Один покупатель имеет один заранее созданный кошелёк в USD с нулевым начальным балансом. Владелец определяется по проверенному токену. Телефон и компьютер работают с одним кошельком.
-- Цена берётся из серверного каталога по `sku` и фиксируется при создании заказа. Оплата и возврат всегда полные. Возврат за заказ поступает в кошелёк и сразу доступен после фиксации транзакции. Stripe участвует только в пополнении.
-- Выдачей цифрового товара считается открытие доступа по состоянию `fulfilled` в этой же БД. Если выдачу выполняет внешняя система, для неё потребуется отдельный протокол. Частичные возвраты, вывод денег и оспаривание карточных платежей здесь не рассматриваются.
-- В Docker Compose работают PostgreSQL, миграции Alembic и FastAPI. Для локального режима добавляется мок Stripe. API стартует после успешных миграций. Фонового обработчика и очереди нет: всё выполняется в рамках HTTP-запроса.
+## Scope
 
-### Упрощения для тестового задания
+- One customer has one wallet in USD, created in advance with a zero balance. The owner is taken from a verified token. A phone and a laptop work with the same wallet.
+- The price comes from the server catalogue by `sku` and is fixed when the order is created. Payment and refund are always for the full amount. The refund goes to the wallet and can be spent as soon as the transaction is committed. Stripe takes part only in top-ups.
+- Delivery of the digital product means that access is open when the order is `fulfilled` in the same database. If an external system delivers, it needs its own protocol. Partial refunds, withdrawals and card disputes are out of scope.
+- Docker Compose runs PostgreSQL, the Alembic migrations and FastAPI, and a Stripe mock for local work. The API starts after the migrations succeed. There is no background worker and no queue: everything happens inside an HTTP request.
 
-Скоуп рассчитан на 8–16 часов. Гарантии раздела 1 и автомат заказа сохраняются полностью. Упрощена только интеграция со Stripe и эксплуатационная защита.
+### Simplifications for the test assignment
 
-| Упрощение | Чем платим | Как вернуть полную версию |
+The scope was planned for 8 to 16 hours. The guarantees of section 1 and the order states are complete. Only the Stripe integration and the protection in operation are simpler.
+
+| Simplification | Price | How to get the full version |
 | --- | --- | --- |
-| `POST /v1/topups` создаёт PaymentIntent сразу, в рамках запроса. | Запрос ждёт ответа Stripe. При его недоступности клиент получает `503` и повторяет запрос с тем же ключом. | Создание в фоновом обработчике, клиент опрашивает статус. |
-| Вебхук применяет результат синхронно в одной транзакции. Потерянный вебхук закрывает метод `reconcile`. | Сверка запускается вручную, из CLI по cron или повтором `POST /v1/topups`. Встроенного расписания нет. | Очередь `stripe_events` с состояниями и фоновый обработчик с `next_check_at`. |
-| Нет отдельной роли БД для `ledger_entries`. | Неизменяемость журнала обеспечивают код и триггеры. Они останавливают ошибочный запрос, но владелец таблицы может их отключить или удалить. | Роль приложения только с `SELECT` и `INSERT` на журнал, Alembic под владельцем схемы. |
+| `POST /v1/topups` creates the PaymentIntent inside the request | The request waits for Stripe. If Stripe is not available, the client gets `503` and repeats with the same key | Create it in a background worker, the client polls the status |
+| A webhook applies its result at once, in one transaction. A lost webhook is closed by `reconcile` | Reconcile is started by hand, from the CLI by cron, or by a repeat of `POST /v1/topups`. There is no built-in schedule | A queue of `stripe_events` with states and a worker with `next_check_at` |
+| No separate database role for `ledger_entries` | The code and the triggers keep the ledger unchanged. They stop a wrong query, but the table owner can disable or drop them | An application role with only `SELECT` and `INSERT` on the ledger, Alembic under the schema owner |
 
-## 1. Данные и ограничения
+## 1. Data and constraints
 
-Все денежные поля имеют тип **`BIGINT` в центах**. В HTTP передаются целые числа, дробные значения отклоняются без округления. Валюта фиксирована как `usd`. Идентификаторы доменных объектов имеют тип `UUID`, ключи запросов и идентификаторы Stripe — `TEXT`, время — `TIMESTAMPTZ`. У каждой таблицы есть `created_at`. Поля обязательны, кроме явно отмеченных знаком `?`. Значения статусов и видов операций ограничены через `CHECK`.
+All money fields are **`BIGINT` in cents**. HTTP carries integers, and fractions are refused without rounding. The currency is always `usd`. IDs of domain objects are `UUID`, request keys and Stripe IDs are `TEXT`, times are `TIMESTAMPTZ`. Every table has `created_at`; `orders` and `topups` also have `updated_at`. Fields are required unless marked with `?`. `CHECK` limits the values of statuses and kinds.
 
-| Таблица | Основные поля | Ключи и ограничения |
+| Table | Main fields | Keys and constraints |
 | --- | --- | --- |
-| `wallets` | `id`, `owner_id`, `balance_cents`, `last_seq BIGINT` | `PK(id)`, `UNIQUE(owner_id)`, `CHECK(balance_cents >= 0)`, `CHECK(last_seq >= 0)`. Начальные значения баланса и номера проводки равны нулю. |
-| `orders` | `id`, `wallet_id`, `sku`, `amount_cents`, `status`, `version BIGINT`, `create_key` | `PK(id)`, `UNIQUE(wallet_id, id)`, `UNIQUE(wallet_id, create_key)`. Цена > 0. Версия начинается с 1 и растёт при каждом переходе. |
-| `topups` | `id`, `wallet_id`, `amount_cents`, `status`, `create_key`, `stripe_payment_intent_id?`, `failure_code?` | `PK(id)`, `UNIQUE(wallet_id, id)`, `UNIQUE(wallet_id, create_key)`, `UNIQUE(stripe_payment_intent_id)`. Сумма от 50 до 99 999 999 центов для [платежей в USD](https://docs.stripe.com/api/payment_intents/create). Успех требует привязанного PaymentIntent. |
-| `ledger_entries` | `wallet_id`, `seq BIGINT`, `kind`, `delta_cents`, `order_id?`, `topup_id?` | `PK(wallet_id, seq)`, `seq > 0`. Знак, источник и уникальность каждой проводки заданы ниже. |
-| `order_commands` | `wallet_id`, `action` (`pay` или `cancel`), `request_key`, `order_id`, `http_status`, `result_code`, `effect_seq?` | `PK(wallet_id, action, request_key)`. Сохраняет результат команды, включая бизнес-отказ. При успехе `(wallet_id, effect_seq)` ссылается на проводку. Несколько ключей могут указывать на одну проводку. |
-| `stripe_events` | `event_id TEXT`, `event_type`, `intent_id`, `topup_id?`, `outcome` | `PK(event_id)` отсеивает повторную доставку. Исходы `applied`, `ignored`, `mismatch`. Строка вставляется в транзакции, которая применяет событие. Разные события одного PaymentIntent допустимы. |
+| `wallets` | `id`, `owner_id`, `balance_cents`, `last_seq BIGINT` | `PK(id)`, `UNIQUE(owner_id)`, `CHECK(balance_cents >= 0)`, `CHECK(last_seq >= 0)`. Balance and entry number start at zero |
+| `orders` | `id`, `wallet_id`, `sku`, `amount_cents`, `status`, `version BIGINT`, `create_key` | `PK(id)`, `UNIQUE(wallet_id, id)`, `UNIQUE(wallet_id, create_key)`. The price is above 0. The version starts at 1 and grows with every transition |
+| `topups` | `id`, `wallet_id`, `amount_cents`, `status`, `create_key`, `stripe_payment_intent_id?`, `failure_code?` | `PK(id)`, `UNIQUE(wallet_id, id)`, `UNIQUE(wallet_id, create_key)`, `UNIQUE(stripe_payment_intent_id)`. The amount is from 50 to 99,999,999 cents, the limits for [payments in USD](https://docs.stripe.com/api/payment_intents/create). `succeeded` needs a bound PaymentIntent |
+| `ledger_entries` | `wallet_id`, `seq BIGINT`, `kind`, `delta_cents`, `order_id?`, `topup_id?` | `PK(wallet_id, seq)`, `seq > 0`. Sign, source and uniqueness of each entry are described below |
+| `order_commands` | `wallet_id`, `action` (`pay` or `cancel`), `request_key`, `order_id`, `http_status`, `result_code`, `effect_seq?` | `PK(wallet_id, action, request_key)`. Stores the result of a command, also a refusal. On success `(wallet_id, effect_seq)` points at the ledger entry. Several keys may point at one entry |
+| `stripe_events` | `event_id TEXT`, `event_type`, `intent_id`, `topup_id?`, `outcome`, `detail?` | `PK(event_id)` removes repeated deliveries. Outcomes are `applied`, `ignored`, `mismatch`. The row is inserted in the transaction that applies the event. One PaymentIntent may have several events |
 
-`wallet_id` в доменных таблицах ссылается на `wallets.id`. Составные внешние ключи `(wallet_id, order_id)` и `(wallet_id, topup_id)` ссылаются на соответствующие пары `(wallet_id, id)`. Это исключает проводку по чужому заказу или пополнению. Каскадного удаления нет. `stripe_events` хранит идентификаторы провайдера без внешних ключей: событие с несовпадающими данными тоже записывается.
+`wallet_id` in the domain tables points at `wallets.id`. The composite foreign keys `(wallet_id, order_id)` and `(wallet_id, topup_id)` point at the pairs `(wallet_id, id)`, so an entry cannot belong to an order or top-up of another wallet. Nothing is deleted by cascade. `stripe_events` keeps the IDs of Stripe without foreign keys, because an event that does not match is stored too.
 
-### Неизменяемый журнал
+### The append-only ledger
 
-`ledger_entries` работает в режиме **append-only**. Отдельной роли БД нет, приложение и Alembic используют одного пользователя. Неизменяемость обеспечивают два уровня. В коде журнал доступен только через функцию добавления проводки и запросы чтения. Миграции создают на `ledger_entries` триггеры `BEFORE UPDATE OR DELETE` (для строк) и `BEFORE TRUNCATE` (для команды: строковый триггер на `TRUNCATE` не срабатывает), которые завершают операцию ошибкой. Это защита от ошибки, а не от владельца таблицы или суперпользователя. Возврат добавляет новую строку, исходное списание сохраняется. Незавершённые пополнения видны в списке пополнений, отказы оплаты — в ответах на команды. В денежную историю они не попадают.
+`ledger_entries` is **append-only**. There is no separate database role: the application and Alembic use one user. Two things keep the ledger unchanged. In the code, the ledger is reachable only through the function that adds an entry and through reads. The migrations create two triggers on `ledger_entries`, `BEFORE UPDATE OR DELETE` for rows and `BEFORE TRUNCATE` for the statement (a row trigger does not fire on `TRUNCATE`), and both stop the operation with an error. This protects from a mistake, not from the table owner or a superuser. A refund adds a new row, and the original debit stays. Unfinished top-ups are visible in the list of top-ups, and refused payments in the answers to the commands. They do not appear in the money history.
 
-| `kind` | Источник и знак, проверяемые одним общим `CHECK` | [Частичный уникальный индекс](https://www.postgresql.org/docs/17/indexes-partial.html) |
+| `kind` | Source and sign, checked by one `CHECK` | [Partial unique index](https://www.postgresql.org/docs/17/indexes-partial.html) |
 | --- | --- | --- |
-| `topup` | Только `topup_id` заполнен, `delta_cents > 0` | `UNIQUE(topup_id) WHERE kind = 'topup'` |
-| `debit` | Только `order_id` заполнен, `delta_cents < 0` | `UNIQUE(order_id) WHERE kind = 'debit'` |
-| `refund` | Только `order_id` заполнен, `delta_cents > 0` | `UNIQUE(order_id) WHERE kind = 'refund'` |
+| `topup` | Only `topup_id` is set, `delta_cents > 0` | `UNIQUE(topup_id) WHERE kind = 'topup'` |
+| `debit` | Only `order_id` is set, `delta_cents < 0` | `UNIQUE(order_id) WHERE kind = 'debit'` |
+| `refund` | Only `order_id` is set, `delta_cents > 0` | `UNIQUE(order_id) WHERE kind = 'refund'` |
 
-**Инварианты после каждого коммита**
+**Invariants after every commit**
 
-1. Для каждого кошелька `balance_cents = COALESCE(SUM(delta_cents), 0)`, баланс неотрицателен. Сохранённый баланс позволяет проверять доступные средства без суммирования всей истории. Проводки пронумерованы от 1 до `last_seq` без пропусков.
-2. Для `succeeded` есть ровно одно зачисление на сумму пополнения. Для `pending` и `failed` зачислений нет.
-3. Набор проводок заказа соответствует таблице переходов ниже. Суммы списания и возврата равны неизменяемой цене заказа по модулю.
+1. For every wallet `balance_cents = COALESCE(SUM(delta_cents), 0)`, and the balance is not negative. The stored balance lets a payment check the money without adding up the whole history. The entries are numbered from 1 to `last_seq` without gaps.
+2. A `succeeded` top-up has exactly one credit of its amount. A `pending` or `failed` one has none.
+3. The entries of an order match the table of transitions below. The debit and the refund equal the fixed price of the order.
 
-Индексы ограничивают число проводок. Соответствие сумм и статусов между таблицами обеспечивает общий транзакционный обработчик, а независимая проверка в тестах сверяет эти условия в одном снимке БД. Для списков нужны индексы по `(wallet_id, created_at, id)` на заказах и пополнениях. Для сверки нужен частичный индекс по `created_at` на `topups WHERE status = 'pending'`.
+The indexes limit the number of entries. That amounts and statuses agree between tables is the work of the common transaction code, and an independent check in the tests compares them in one snapshot. Lists of orders and top-ups use indexes on `(wallet_id, created_at, id)`. Reconcile uses a partial index on `topups(created_at) WHERE status = 'pending'`.
 
-## 2. Автомат заказа
+## 2. Order states
 
-| Текущий статус | Команда и условие | Следующий статус | Изменение кошелька | Вся история этого заказа после перехода |
+| Current status | Command and condition | Next status | Wallet change | All entries of this order afterwards |
 | --- | --- | --- | --- | --- |
-| Заказа ещё нет | Создать по `sku` | `created` | 0 | Пусто |
-| `created` | `pay`, денег достаточно | `paid` | −цена | Один `debit` |
-| `created` | `pay`, денег мало | `created` | 0 | Пусто, отказ `409 insufficient_funds` |
-| `paid` | `cancel` | `cancelled` | +цена | Один `debit`, затем один `refund` |
-| `paid` | `fulfill` | `fulfilled` | 0 | Один `debit` |
+| No order yet | Create by `sku` | `created` | 0 | None |
+| `created` | `pay`, enough money | `paid` | -price | One `debit` |
+| `created` | `pay`, not enough money | `created` | 0 | None, refusal `409 insufficient_funds` |
+| `paid` | `cancel` | `cancelled` | +price | One `debit`, then one `refund` |
+| `paid` | `fulfill` | `fulfilled` | 0 | One `debit` |
 
-`cancelled` и `fulfilled` — конечные состояния. Повторы не увеличивают версию заказа. Если команда пришла с **новым ключом**, результат определяется текущим состоянием.
+`cancelled` and `fulfilled` are final. Repeats do not raise the version of the order. For a command with a **new key** the current state decides:
 
-- Повтор оплаты `paid` или `fulfilled` возвращает `200 already_paid` и ссылку на первое списание даже при нулевом остатке. Оплата `cancelled` получает `409 order_cancelled`.
-- Отмена `created` получает `409 not_paid`. Этот запрос не ставит отмену в очередь. Отмена `fulfilled` получает `409 already_fulfilled`. Повтор отмены `cancelled` возвращает `200 already_refunded` и ссылку на первый возврат.
-- Повтор выдачи `fulfilled` возвращает `200` без изменений. Выдача `created` или `cancelled` получает `409`. Других переходов нет.
+- `pay` on `paid` or `fulfilled` returns `200 already_paid` and points at the first debit, even with a zero balance. `pay` on `cancelled` gets `409 order_cancelled`.
+- `cancel` on `created` gets `409 not_paid`. The cancel is not queued. `cancel` on `fulfilled` gets `409 already_fulfilled`. `cancel` on `cancelled` returns `200 already_refunded` and points at the first refund.
+- `fulfill` on `fulfilled` returns `200` and changes nothing. `fulfill` on `created` or `cancelled` gets `409`. There are no other transitions.
 
-### Почти одновременные оплата и отмена
+### Pay and cancel at almost the same time
 
-Исходно заказ в `created`, цена `P`, баланс `B`. Рассматриваются две новые команды без других операций. Порядок задаёт получение блокировок с последующей фиксацией транзакций. Порядок прихода HTTP-ответов может отличаться.
+The order is `created`, its price is `P`, the balance is `B`. Two new commands arrive and nothing else happens. The order is set by who gets the locks first. The HTTP answers may arrive in another order.
 
-| Условие и порядок выполнения | Ответ на оплату | Ответ на отмену | Итоговый заказ | Баланс | Проводки заказа по порядку |
+| Condition and order | Answer to pay | Answer to cancel | Order at the end | Balance | Entries of the order |
 | --- | --- | --- | --- | --- | --- |
-| `B ≥ P`, оплата первой | `200 paid` | `200 refunded` | `cancelled` | `B` | `debit −P`, `refund +P` |
-| `B ≥ P`, отмена первой | `200 paid` | `409 not_paid` | `paid` | `B − P` | `debit −P` |
-| `B < P`, любой порядок | `409 insufficient_funds` | `409 not_paid` | `created` | `B` | Пусто |
+| `B >= P`, pay first | `200 paid` | `200 refunded` | `cancelled` | `B` | `debit -P`, `refund +P` |
+| `B >= P`, cancel first | `200 paid` | `409 not_paid` | `paid` | `B - P` | `debit -P` |
+| `B < P`, any order | `409 insufficient_funds` | `409 not_paid` | `created` | `B` | None |
 
-Если заказ уже `paid`, повтор оплаты и первая отмена в любом порядке оставят `cancelled` и ровно одну пару проводок. При гонке отмены с выдачей из `paid` проходит одна команда. Победа выдачи оставляет одно списание, победа отмены добавляет один возврат и закрывает возможность выдачи.
+If the order is already `paid`, a repeated pay and the first cancel end in `cancelled` with exactly one pair of entries, in any order. When cancel and fulfill race on a `paid` order, one of them wins. If fulfill wins, there is one debit. If cancel wins, there is one refund and the order can no longer be fulfilled.
 
-**Что видит покупатель.** Ответ на оплату или отмену содержит `result_code`, номер проводки `effect_seq` при успехе и снимок заказа с `version`, балансом и `last_seq`. Клиент сравнивает версии заказа и номера проводок кошелька раздельно. При расхождении ответов он запрашивает `GET /v1/orders/{id}`, который возвращает заказ, его проводки и баланс из одного снимка. Так запоздалый ответ об оплате не скрывает последующий возврат.
+**What the customer sees.** The answer to pay or cancel has `result_code`, on success the entry number `effect_seq`, and a snapshot with the order `version`, the balance and `last_seq`. The client compares order versions and wallet entry numbers separately. If two answers disagree, it asks `GET /v1/orders/{id}`, which returns the order, its entries and the balance from one snapshot. So a late "paid" answer does not hide a later refund.
 
-## 3. Транзакции и идемпотентность
+## 3. Transactions and idempotency
 
-Каждая конкурентная задача использует [отдельную SQLAlchemy AsyncSession](https://docs.sqlalchemy.org/en/20/orm/extensions/asyncio.html#using-asyncsession-with-concurrent-tasks). Для записи достаточно PostgreSQL [READ COMMITTED](https://www.postgresql.org/docs/17/transaction-iso.html). После ожидания `SELECT … FOR UPDATE` возвращает актуальную версию строки. Блокировки удерживаются до завершения транзакции.
+Every concurrent task uses [its own SQLAlchemy AsyncSession](https://docs.sqlalchemy.org/en/20/orm/extensions/asyncio.html#using-asyncsession-with-concurrent-tasks). The design is made for PostgreSQL [READ COMMITTED](https://www.postgresql.org/docs/17/transaction-iso.html): after waiting, `SELECT ... FOR UPDATE` returns the current version of the row, and the following statements see everything committed before them. Locks are held until the end of the transaction. The code does not set the level, so a changed server default applies. The tests run at all three levels; what changes above READ COMMITTED is in [testing.md](testing.md#isolation-levels).
 
-### Единый порядок блокировок
+### One lock order
 
-1. **Кошелёк.** Начать короткую транзакцию и получить `wallets` по владельцу или проверенному `wallet_id` через `SELECT … FOR UPDATE`. Для вебхука, сверки и выдачи разрешён предварительный поиск идентификатора кошелька без блокировок. Он служит только для маршрутизации.
-2. **Один заказ или одно пополнение.** Отдельным `SELECT … FOR UPDATE` найти строку по `(wallet_id, id)`. Отсутствие своего ресурса даёт `404` до проверки ключа команды. Для создания вместо поиска по ID проверить `(wallet_id, create_key)` и параметры **до вставки**. Вставить строку только при отсутствии ключа. В ORM использовать свежую сессию или [принудительно обновить загруженные объекты](https://docs.sqlalchemy.org/en/20/orm/queryguide/api.html#populate-existing). До блокировок не должно быть отложенных изменений для автоматического сохранения.
-3. **Команда или событие.** Для оплаты и отмены проверить сохранённый результат по ключу. При повторе вернуть его без нового перехода. Для вебхука вставить строку в `stripe_events` через `INSERT … ON CONFLICT (event_id) DO NOTHING`. Если строка уже была, это повторная доставка: завершить транзакцию без изменений. Сверка без события пропускает этот шаг.
-4. **Денежный эффект.** Проверить переход состояния, затем для новой оплаты проверить остаток. При движении денег увеличить `last_seq` на один, добавить проводку с этим номером и применить её `delta_cents` к балансу. Обновить статус и версию заказа либо статус пополнения. Сохранить результат команды или исход события в той же транзакции.
-5. **Фиксация.** Отдать ответ только после коммита. Бизнес-отказ фиксирует только результат команды. При технической ошибке откатывается вся транзакция, включая проводку и запись события. Конфликт уникальности проводки требует отката и проверки исходной операции в новой транзакции. Продолжать обновление баланса после пропуска вставки запрещено.
+1. **Wallet.** Start a short transaction and read the `wallets` row by owner or by a checked `wallet_id` with `SELECT ... FOR UPDATE`. Webhook, reconcile and fulfill may first look up the wallet ID without locks. That lookup only finds the way.
+2. **One order or one top-up.** Find the row by `(wallet_id, id)` with a separate `SELECT ... FOR UPDATE`. A missing own resource gives `404` before the command key is checked. For a create, check `(wallet_id, create_key)` and the parameters **before the insert**, and insert only if there is no such key. The ORM uses a fresh session and [refreshes loaded objects](https://docs.sqlalchemy.org/en/20/orm/queryguide/api.html#populate-existing). There must be no pending changes to flush before the locks are taken.
+3. **Command or event.** For pay and cancel, look for a stored result under the key. If there is one, return it without a new transition. For a webhook, look for `event_id` in `stripe_events`. If the row exists, this is a repeated delivery: finish without changes. Reconcile has no event and skips this step.
+4. **Money.** Check the state transition, and for a new payment check the balance. To move money, raise `last_seq` by one, add an entry with this number and apply its `delta_cents` to the balance. Update the status and version of the order, or the status of the top-up. Store the command result, or the event with its outcome, in the same transaction.
+5. **Commit.** Answer only after the commit. A refusal stores only the command result. A technical error rolls back everything, including the entry and the event row. A conflict on a unique index also rolls back the transaction, and the operation is checked again in a new one. The balance is never updated after a skipped insert.
 
-Все пути, включая возврат, выдачу, создание, вебхук и сверку, следуют этому [порядку блокировок](https://www.postgresql.org/docs/17/explicit-locking.html#LOCKING-DEADLOCKS). В одной транзакции нет второго кошелька или второго заказа. Конкурент за тот же кошелёк ждёт уже на первом шаге, до захвата зависимых строк. Поэтому в описанных операциях нет цикла ожидания. Две одновременные доставки одного события тоже сериализуются на кошельке: вторая увидит вставленную строку `stripe_events` и ничего не изменит.
+All write paths, including refund, fulfill, create, webhook and reconcile, follow this [lock order](https://www.postgresql.org/docs/17/explicit-locking.html#LOCKING-DEADLOCKS). There is one exception: an event for an unknown top-up has no wallet, so it is only stored. One transaction never holds a second wallet or a second order. A competitor for the same wallet waits at the first step, before it holds any other row, so these operations cannot form a waiting cycle. Two deliveries of one event also wait for each other at the wallet: the second one sees the row in `stripe_events` and changes nothing.
 
-**Stripe вне транзакций.** Создание, чтение и отмена PaymentIntent выполняются без открытой транзакции, блокировки не удерживаются во время сетевого запроса. Результат вызова применяется отдельной короткой транзакцией с повторной проверкой статуса под блокировками. Поэтому гонка вебхука, сверки и повтора `POST /v1/topups` не даёт второго движения денег.
+**Stripe outside transactions.** Creating, reading and cancelling a PaymentIntent happens without an open transaction, and no locks are held during the network call. The result is applied in a separate short transaction, which checks the status again under the locks. So a webhook, reconcile and a repeated `POST /v1/topups` at the same time do not move the money twice.
 
-На случай взаимоблокировки с посторонней транзакцией (`40P01`) или ошибки сериализации (`40001`) допустим ограниченный повтор всей транзакции с небольшой случайной задержкой. После исчерпания попыток — `503`. При потере связи на коммите клиент повторяет запрос с тем же ключом. Лимиты пула соединений и времени ожидания блокировки ограничивают очередь при всплеске запросов.
+A deadlock (`40P01`), for example with a foreign transaction, a serialization failure (`40001`) or a unique conflict (`23505`) re-runs the whole transaction after a small random delay, up to `TX_RETRY_ATTEMPTS` times. If a deadlock or serialization failure is still there after the last attempt, the client gets `503`. A lock or statement timeout gives `503` at once. If the connection is lost during the commit, the client repeats the request with the same key. Limits on the connection pool and on the lock wait keep the queue short in a burst.
 
-### Что считается повтором
+### What counts as a repeat
 
-- Клиент создаёт `Idempotency-Key` для каждой новой команды создания, оплаты и отмены и сохраняет его до получения конечного результата. Для создания область уникальности — кошелёк и тип ресурса. Повтор с тем же `sku` или суммой возвращает исходный ресурс. Изменение параметров даёт `409 idempotency_conflict`.
-- Для `pay` и `cancel` ключ ограничен кошельком и действием. Повтор с другим доступным `order_id` даёт `409 idempotency_conflict`. Для того же заказа воспроизводятся сохранённые HTTP-код, результат и номер проводки, а снимок состояния читается заново. Например, если ответ об оплате потерялся, а заказ уже отменён, повтор вернёт `result_code = paid` и `status = cancelled`.
-- Если денег не хватило, после пополнения для новой попытки требуется **новый ключ**. Повтор со старым ключом вернёт прежний отказ. Разные ключи у двух устройств не позволяют обойти состояние заказа и уникальные индексы журнала.
+- The client makes an `Idempotency-Key` for every new create, pay or cancel, and keeps it until it has the final result. For a create the key is unique per wallet and resource type. A repeat with the same `sku` or amount returns the original resource. Other parameters give `409 idempotency_conflict`.
+- For `pay` and `cancel` the key is unique per wallet and action. A repeat with another available `order_id` gives `409 idempotency_conflict`. For the same order the stored HTTP code, result and entry number are returned, and the state is read again. For example, if the answer to a payment was lost and the order is already cancelled, the repeat returns `result_code = paid` and `status = cancelled`.
+- If there was not enough money, a new attempt after a top-up needs a **new key**. The old key returns the old refusal. Different keys on two devices do not get around the order state and the unique indexes of the ledger.
 
-## 4. HTTP API и пополнение
+## 4. HTTP API and top-ups
 
-Пользовательские маршруты работают только с ресурсами владельца. Отсутствие аутентификации даёт `401`, чужой или неизвестный ресурс — `404`, некорректная сумма или отсутствие обязательного ключа — `422`. Списки имеют ограничение размера страницы и курсор. Для журнала курсор основан на `seq` по убыванию, для остальных списков — на паре `(created_at, id)`.
+Customer routes work only with resources of the owner. No authentication gives `401`, a foreign or unknown resource `404`, a wrong amount or a missing required key `422`. Lists have a page limit and a cursor. The ledger cursor uses `seq` in descending order, the other lists use the pair `(created_at, id)`.
 
-| Метод и путь | Назначение и ответ |
+| Method and path | Purpose and answer |
 | --- | --- |
-| `GET /v1/wallet` | `200` с `balance_cents`, `currency`, `last_seq`. |
-| `GET /v1/wallet/entries` | `200` с историей движений, знаком суммы, временем, номером и ссылкой на заказ или пополнение. |
-| `POST /v1/topups` | `amount_cents` и ключ. Создаёт пополнение и PaymentIntent в рамках запроса. `201` с локальным ID, `pending` и `client_secret`. Повтор с тем же ключом возвращает `200` и текущее состояние, для `pending` — секрет того же PaymentIntent. `503 provider_unavailable`, если Stripe не ответил: пополнение остаётся `pending`, повтор с тем же ключом продолжит создание. |
-| `GET /v1/topups`, `GET /v1/topups/{id}` | Все попытки и детали одной попытки. Видны сумма, статус и безопасный код причины отказа. Секрет не возвращается. |
-| `POST /v1/topups/{id}/cancel` | Отказ от незавершённого пополнения. Отменяет PaymentIntent в Stripe и применяет итог через сверку. `200` с `failed` либо с `succeeded`, если платёж успел пройти. Для завершённого пополнения `200` с текущим статусом. |
-| `POST /v1/orders` | `sku` и ключ. `201` с ценой и `created`. Повтор возвращает `200` и тот же заказ. |
-| `GET /v1/orders`, `GET /v1/orders/{id}` | Статусы заказов и детали одного заказа. Детали читаются одним SQL-запросом или в транзакции `REPEATABLE READ READ ONLY`. |
-| `POST /v1/orders/{id}/pay`, `POST /v1/orders/{id}/cancel` | Обязателен ключ. Сумма определяется заказом. Результаты `200` и `409` приведены в автомате. |
-| `POST /internal/orders/{id}/fulfill` | Только служебный токен. Атомарно открывает доступ или отклоняет недопустимый переход. |
-| `POST /internal/topups/{id}/reconcile` | Только служебный токен. Сверяет одно пополнение со Stripe, `200` с итоговым статусом. Для всех зависших пополнений есть CLI `python -m app.cli reconcile --older-than 15m`. |
-| `POST /webhooks/stripe` | Аутентификация по подписи Stripe. `204` после коммита, в том числе для дубликата, необрабатываемого типа и несовпадения данных. `400` для неверной подписи, `5xx` при ошибке БД, тогда Stripe повторит доставку. |
+| `GET /v1/wallet` | `200` with `balance_cents`, `currency`, `last_seq` |
+| `GET /v1/wallet/entries` | `200` with the money history: signed amount, time, number and the ID of the order or top-up |
+| `POST /v1/topups` | `amount_cents` and a key. Creates a top-up and a PaymentIntent inside the request. `201` with the local ID, `pending` and `client_secret`, or with `failed` if Stripe finally refused. A repeat with the same key returns `200` and the current state, and for `pending` the secret of the same PaymentIntent while it can still be paid. `503 provider_unavailable` if Stripe did not answer: the top-up stays `pending`, and a repeat with the same key goes on |
+| `GET /v1/topups`, `GET /v1/topups/{id}` | All attempts, and the details of one. They show the amount, the status and a safe code of the failure. The secret is not returned |
+| `POST /v1/topups/{id}/cancel` | Gives up an unfinished top-up. Cancels the PaymentIntent at Stripe and applies the result through reconcile. `200` with `failed`, or with `succeeded` if the payment was faster. `200` with `pending` if a payment that does not match is on record. For a finished top-up `200` with its status |
+| `POST /v1/orders` | `sku` and a key. `201` with the price and `created`. A repeat returns `200` and the same order |
+| `GET /v1/orders`, `GET /v1/orders/{id}` | Order statuses, and the details of one order, read in one `REPEATABLE READ READ ONLY` transaction |
+| `POST /v1/orders/{id}/pay`, `POST /v1/orders/{id}/cancel` | A key is required. The order sets the amount. The `200` and `409` results are in section 2 |
+| `POST /internal/orders/{id}/fulfill` | Service token only. Opens the access or refuses a wrong transition, in one transaction |
+| `POST /internal/topups/{id}/reconcile` | Service token only. Compares one top-up with Stripe, `200` with its status. For all stuck top-ups there is the CLI `python -m app.cli reconcile --older-than 15m` |
+| `POST /webhooks/stripe` | The Stripe signature is the authentication. `204` after the commit, also for a repeat, an event type that is not handled and data that does not match. `400` for a bad signature. `5xx` on a database error, and then Stripe delivers again |
 
-### Жизненный цикл платежа
+### Life cycle of a payment
 
-1. **Создать пополнение.** Первая транзакция блокирует кошелёк, проверяет ключ и сохраняет `pending`. Вне транзакции API создаёт [PaymentIntent](https://docs.stripe.com/payments/payment-intents) в тестовом режиме с суммой из БД, валютой `usd`, оплатой картой, автоматическим списанием и `metadata.topup_id`. Ключ идемпотентности Stripe — `topup:{id}`. Вторая короткая транзакция привязывает ID провайдера, если поле пусто. Совпадающий ID означает повтор, менять привязку нельзя. Только после коммита привязки клиент получает `client_secret`. **Секрет выдаётся только для привязанного PaymentIntent.** Таймаут или `5xx` Stripe оставляют `pending` без ID и дают `503`. Окончательный отказ Stripe (`4xx`) переводит пополнение в `failed` с кодом причины.
-2. **Подтвердить.** Секрет передаётся по TLS с `Cache-Control: no-store` и не записывается в журнал, URL или БД. Карточные реквизиты вводятся в Stripe.js. Клиент может закрыть страницу, найти пополнение в списке и продолжить оплату повтором `POST /v1/topups` с сохранённым ключом. Возврат браузера и ответ клиентского SDK не зачисляют деньги.
-3. **Принять и применить событие.** FastAPI проверяет [подпись Stripe и время по исходным байтам тела](https://docs.stripe.com/webhooks) с заголовком `Stripe-Signature` и секретом вебхука. Обрабатываются [события PaymentIntent](https://docs.stripe.com/api/events/types) `payment_intent.created`, `payment_intent.processing`, `payment_intent.succeeded`, `payment_intent.payment_failed` и `payment_intent.canceled`. Прочие подписанные события подтверждаются без обработки. Состояние платежа берётся из `data.object` события. Подписанный payload подлинный, поэтому дополнительный запрос к Stripe не нужен. Обработка идёт синхронно, одной транзакцией по порядку блокировок: кошелёк по `metadata.topup_id`, пополнение, запись события, проверка, переход. Проверяются тестовый режим, `metadata.topup_id`, валюта и сумма, для успеха также [полученная сумма](https://docs.stripe.com/api/payment_intents/object) `amount_received = amount_cents`. Пустая привязка заполняется ID из события. Так `payment_intent.created` восстанавливает привязку, если ответ на создание потерялся. Неизвестное пополнение, чужой ID или несовпадение суммы записывают исход `mismatch` с логом уровня error, без движения денег. Ответ `204` означает, что результат уже зафиксирован.
-4. **Сверить без вебхука.** Метод `reconcile(topup_id)` нужен на случай потерянного события. Он работает только с `pending`. Вне транзакции он получает актуальный PaymentIntent из Stripe. Если ID ещё не привязан и с локального создания прошло меньше 24 часов, сверка повторяет создание с тем же ключом Stripe и привязывает результат. У [ключей Stripe API v1](https://docs.stripe.com/api/idempotent_requests) ограничен срок хранения, поэтому позже повторное создание запрещено. Такое пополнение переводится в `failed` с кодом `provider_unbound`: секрет не выдавался, значит покупатель не мог оплатить этот PaymentIntent. Если в `stripe_events` всё же записан успешный платёж по этому пополнению (сумма или валюта не совпали), оно не закрывается и остаётся `pending` до ручного разбора; то же правило действует для `/cancel`. Полученное состояние применяется той же транзакционной функцией, что и событие, без шага записи события. Сверку запускают служебный маршрут, CLI и повтор `POST /v1/topups` для привязанного пополнения. CLI обходит все `pending` старше порога постранично: брошенные пополнения остаются `pending`, и проверка только самой старой страницы никогда не дошла бы до новых.
-5. **Применить результат.** Вебхук, сверка и отказ используют одну функцию и следуют таблице ниже. Переходы идут только из `pending` в конечный статус. Конечные состояния PaymentIntent в Stripe тоже окончательны. Поэтому порядок прихода событий не важен: устаревшее событие с промежуточным состоянием ничего не меняет. Уже завершённое пополнение не меняется, противоречивый конечный результат записывается как `mismatch` и требует разбирательства.
+1. **Create the top-up.** The first transaction locks the wallet, checks the key and stores `pending`. Outside a transaction the API creates a [PaymentIntent](https://docs.stripe.com/payments/payment-intents) with the amount from the database, `usd`, card payment, automatic capture and `metadata.topup_id`. The Stripe idempotency key is `topup:{id}`. A second short transaction binds the Stripe ID if the field is empty. The same ID means a repeat, and a binding never changes. The client gets `client_secret` only after this commit: **the secret is returned only for a bound PaymentIntent.** A timeout or `5xx` of Stripe leaves the top-up `pending` without an ID and gives `503`. A final refusal of Stripe (`400`, `402`, `404`) turns it into `failed` with the code of the reason.
+2. **Repeat the create.** Stripe [answers a repeated key with its saved first response](https://docs.stripe.com/api/idempotent_requests), so this response can be older than a payment. It is used only to bind the ID. Then the service reads the PaymentIntent by its ID and applies its current state, and only after that may it return the secret. This costs one more request to Stripe, only for a retry of a top-up without an ID.
+3. **Confirm.** The secret goes over TLS with `Cache-Control: no-store` and is not written to logs, URLs or the database. Card data is entered in Stripe.js. The client may close the page, find the top-up in the list and continue with a repeat of `POST /v1/topups` and the saved key. A browser redirect or an answer of the client SDK does not credit money.
+4. **Receive and apply an event.** FastAPI checks the [Stripe signature and time over the raw body](https://docs.stripe.com/webhooks) with the `Stripe-Signature` header and the webhook secret. These [events](https://docs.stripe.com/api/events/types) are handled: `payment_intent.created`, `payment_intent.processing`, `payment_intent.succeeded`, `payment_intent.payment_failed` and `payment_intent.canceled`. Other signed events are confirmed and ignored. The state comes from `data.object` of the event. The signed payload is authentic, so no extra request to Stripe is needed. Everything happens in one transaction in the lock order: the wallet by `metadata.topup_id` (or by the PaymentIntent ID if the metadata does not help), the top-up, the event, the check, the transition. The check covers test mode, `metadata.topup_id`, currency and amount, and for a success also the [received amount](https://docs.stripe.com/api/payment_intents/object), `amount_received = amount_cents`. An empty binding is filled with the ID from a matching event, so `payment_intent.created` restores the binding if the answer to the create was lost. An unknown top-up, a foreign ID or a wrong amount is stored as `mismatch`, logged as an error, and moves no money. `204` means that the result is already committed.
+5. **Reconcile without a webhook.** `reconcile(topup_id)` is for lost events and works only with `pending`. Outside a transaction it gets the current PaymentIntent from Stripe. If there is no ID yet and the top-up is younger than 24 hours, it repeats the create with the same Stripe key and goes on as in step 2. Stripe [may remove a key after 24 hours](https://docs.stripe.com/api/idempotent_requests), so later a repeated create is forbidden. Such a top-up becomes `failed` with the code `provider_unbound`: no secret was issued, so the customer could not pay this PaymentIntent. If `stripe_events` has a successful payment for this top-up with a wrong amount or currency, it is not closed and stays `pending` until a person looks at it. The same rule holds for `/cancel`. The state from Stripe is applied by the same function as an event, only without storing an event. Reconcile is started by the service route, by the CLI and by a repeat of `POST /v1/topups`. The CLI goes through all `pending` top-ups older than the limit page by page: abandoned top-ups stay `pending`, and a check of the oldest page only would never reach the newer ones.
+6. **Apply the result.** Webhook, reconcile and cancel use one function, `apply_intent`, and follow the table below. Transitions go only from `pending` to a final status, and the final states of a PaymentIntent at Stripe are final too. So the order of events does not matter for the money and the status. A finished top-up does not change, and a final result that contradicts it is stored as `mismatch` for a person to look at. `failure_code` of a pending top-up is only information. It follows the last event or reconcile. A late `created` does not erase it, a late `processing` can.
 
-| [Состояние PaymentIntent](https://docs.stripe.com/payments/paymentintents/lifecycle) | Действие и видимый статус пополнения | Проводки |
+| [State of the PaymentIntent](https://docs.stripe.com/payments/paymentintents/lifecycle) | Action and visible status of the top-up | Entries |
 | --- | --- | --- |
-| Ждёт ввода карты, подтверждения, 3-D Secure или находится в `processing` | `pending`. После `payment_intent.payment_failed` сохраняется `failure_code` из `last_payment_error`. Покупатель может ввести другую карту с тем же секретом или отказаться. | Нет |
-| `succeeded` с проверенной суммой | В одной транзакции `pending → succeeded` и увеличение баланса на сумму пополнения. | Одна `topup` |
-| `canceled` либо окончательный отказ создания | `pending → failed` с причиной. Новое пополнение требует нового ключа. | Нет |
-| PaymentIntent не совпал с пополнением (сумма, валюта, `livemode`, `metadata`) | Секрет не выдаётся. Непривязанное пополнение: `pending → failed` с кодом `provider_mismatch`. Привязанное остаётся `pending` до ручного разбора. | Нет |
+| Waits for a card, a confirmation or 3-D Secure, or is `processing` | `pending`. After `payment_intent.payment_failed` the `failure_code` from `last_payment_error` is stored. The customer can try another card with the same secret or give up | None |
+| `succeeded` with the right amount | `pending -> succeeded`, and the balance grows by the amount of the top-up in the same transaction | One `topup` |
+| `canceled`, or a final refusal of the create | `pending -> failed` with the reason. A new top-up needs a new key | None |
+| The PaymentIntent does not match the top-up (amount, currency, `livemode`, `metadata`) | No secret. A top-up without an ID: `pending -> failed` with the code `provider_mismatch`. A bound one stays `pending` until a person looks at it | None |
 
-**Отказ от пополнения.** `POST /v1/topups/{id}/cancel` вызывает [отмену PaymentIntent](https://docs.stripe.com/api/payment_intents/cancel) вне транзакции, затем сверку. Устройство с ранее выданным секретом может успеть подтвердить платёж. Тогда Stripe отклонит отмену, сверка увидит `succeeded` и зачислит деньги. Сервис отражает конечное состояние Stripe и не решает за него. Если сеть оборвалась во время отмены, пополнение остаётся `pending` до следующей сверки.
+**Giving up a top-up.** `POST /v1/topups/{id}/cancel` calls the [cancel of the PaymentIntent](https://docs.stripe.com/api/payment_intents/cancel) outside a transaction and then reconciles. A device that already has the secret may confirm the payment first. Then Stripe refuses the cancel, reconcile sees `succeeded` and credits the money. The service shows the final state of Stripe and does not decide for it. If the network breaks during the cancel, the top-up stays `pending` until the next reconcile.
 
-**Локальный мок.** Мок поддерживает создание PaymentIntent с ключом идемпотентности, получение, подтверждение и отмену. Управляющие маршруты позволяют удержать `processing`, завершить платёж, отклонить карту, создать PaymentIntent и потерять ответ, подавить, задержать или повторить подписанный вебхук с тем же либо другим `event_id`. Мок подписывает события своим секретом тем же алгоритмом, что и Stripe. Сервис проверяет подпись и проводит зачисление тем же путём. Логика мока — один модуль: в Compose он работает как отдельный HTTP-сервис в профиле `mock`, в тестах подключается к приложению напрямую. Управляющие маршруты доступны только в тестовой сети.
+**The local mock.** The mock can create a PaymentIntent with an idempotency key, read, confirm and cancel it. Its control routes can hold a payment in `processing`, finish it, decline a card, create a PaymentIntent and lose the answer, and suppress, delay or repeat a signed webhook with the same or another `event_id`. The mock signs events with its secret by the algorithm of Stripe. The service checks the signature and credits the money in the usual way. The logic is one module: in Compose it runs as a separate HTTP service in the `mock` profile, in the tests it is connected to the application directly. The control routes are not part of the API of the service, and Compose publishes the mock on `127.0.0.1` only.
 
-## 5. Интеграционные проверки
+## 5. Integration tests
 
-**Стенд.** pytest с `httpx.AsyncClient` поверх ASGI-приложения в том же процессе, реальный PostgreSQL в Docker Compose, миграции Alembic с пустой БД и мок Stripe. Приложение в процессе нужно для точек синхронизации внутри транзакций. Для каждого теста выделяются собственные покупатель и данные. Начальный баланс создаётся проведёнными пополнениями. Фикстуры коммитятся до начала гонки. У каждой задачи своё соединение и `AsyncSession`, у проверки результата — ещё одно соединение. Общая откатываемая транзакция для всех запросов скроет конкуренцию.
+**Test stand.** pytest with `httpx.AsyncClient` over the ASGI application in the same process, a real PostgreSQL, Alembic migrations from an empty database and the Stripe mock. The application is in the process because the tests need synchronisation points inside transactions. Every test has its own customer and data. The starting balance comes from completed top-ups, and fixtures are committed before the race starts. Every task has its own connection and `AsyncSession`, and the check of the result uses one more connection. One shared transaction with a rollback for all requests would hide the concurrency.
 
-**Как воспроизвести гонку.** Для заданного порядка тестовая точка синхронизации приостанавливает первую транзакцию сразу после блокировки кошелька. Затем тест запускает второй запрос и через [`pg_blocking_pids`](https://www.postgresql.org/docs/17/functions-info.html) проверяет, что второй ждёт первого. Тест отпускает первую транзакцию и дожидается обеих с таймаутом. Повторить с обратным порядком. Для свободной гонки использовать общий барьер до блокировки, без заранее выбранного победителя. Вебхук обрабатывается синхронно, поэтому результат проверяется сразу после ответа.
+**How to repeat a race.** For a given order, a test-only synchronisation point pauses the first transaction right after it locks the wallet. The test starts the second request and checks with [`pg_blocking_pids`](https://www.postgresql.org/docs/17/functions-info.html) that it waits for the first one. Then it releases the first transaction and waits for both with a timeout. The same is done in the other order. A free race uses a common barrier before the lock, without a chosen winner. A webhook is handled inside its request, so the result can be checked right after the answer.
 
-| Сценарий | Что проверяет тест после коммита |
+| Scenario | What the test checks after the commit |
 | --- | --- |
-| **Два заказа по 8 000 при балансе 10 000**, разные ключи | Ровно один `200 paid` и один `409 insufficient_funds`. Один заказ `paid`, второй `created`, остаток 2 000, один `debit` на −8 000 у победителя. При смене порядка меняется победитель. |
-| Два устройства платят один заказ, затем оба отменяют | Проверить одинаковые и разные ключи, потерю ответа после коммита и повтор оплаты после возврата. По заказу ровно один `debit` и один `refund`, итог `cancelled`. |
-| Одновременные `pay` и `cancel` | Принудительно получить обе очередности при достаточном балансе и проверить отказ при недостаточном. Сравнить оба HTTP-ответа, итоговый GET, остаток и упорядоченные проводки с таблицей раздела 2. |
-| Одновременные `cancel` и `fulfill` | Либо `cancelled` с возвратом без доступа, либо `fulfilled` с доступом без возврата. Проигравший получает `409`. |
-| Закрытие страницы и несколько пополнений | После перезапуска клиента пополнение видно как `pending`, повтор `POST` с тем же ключом возвращает секрет того же PaymentIntent. Провести 6 000 и 4 000. Третье — отклонить карту, затем отказаться. Два `succeeded`, одно `failed`, итог 10 000. Оплатить 8 000, отменить и оплатить другой заказ на 9 000. Итог 1 000. |
-| Дубликаты Stripe и одновременная сверка | Отправить одно событие параллельно несколько раз и ещё одно с новым ID того же платежа. Одновременно запустить сверку и доставить старое событие отказа. Итог `succeeded`, одна положительная проводка, баланс вырос один раз. |
-| Потеря ответа создания PaymentIntent | Мок создаёт PaymentIntent и теряет ответ, клиент получает `503`, пополнение `pending` без ID. Три ветки: `payment_intent.created` привязывает ID; повтор `POST` с тем же ключом получает тот же PaymentIntent; сверка после 24 часов (время подменяется) даёт `failed` без нового создания. Везде не больше одного PaymentIntent, баланс не изменился. |
-| Потеря подтверждающего вебхука | Получить секрет, подтвердить в моке, подавить `payment_intent.succeeded`. До сверки виден `pending`. После `reconcile` видны `succeeded` и одно зачисление. |
-| Отказ в гонке с подтверждением | Подтвердить платёж в моке, подавить вебхук, затем вызвать `/cancel`. Stripe отклоняет отмену, итог `succeeded` с одним зачислением. Во второй ветке отмена проходит раньше: `failed` без денег, позднее событие `payment_failed` ничего не меняет. |
-| Сбой внутри транзакции | Прервать операцию после вставки проводки и до коммита. Проверить отсутствие частичных изменений, включая строку `stripe_events`. Повторить с тем же ключом или тем же `event_id`. Эффект фиксируется один раз. |
-| Повтор ключа и подмена данных | Параллельное создание с одним ключом даёт один ресурс. Смена суммы, `sku` или заказа для того же ключа даёт `409`. Старый отказ после пополнения воспроизводится, новый ключ позволяет оплатить. Чужой заказ, неверная подпись и несовпадение суммы не меняют баланс. |
+| **Two orders of 8,000 on a balance of 10,000**, different keys | Exactly one `200 paid` and one `409 insufficient_funds`. One order is `paid`, the other `created`, 2,000 are left, and the winner has one `debit` of -8,000. In the other order the other one wins |
+| Two devices pay one order, then both cancel it | Same and different keys, a lost answer after the commit, and a repeated payment after the refund. The order has exactly one `debit` and one `refund` and ends as `cancelled` |
+| `pay` and `cancel` at the same time | Both orders are forced with enough money, and the refusal is checked with too little. Both HTTP answers, the final GET, the balance and the entries match the table in section 2 |
+| `cancel` and `fulfill` at the same time | Either `cancelled` with a refund and no access, or `fulfilled` with access and no refund. The loser gets `409` |
+| A closed page and several top-ups | After a restart of the client the top-up is visible as `pending`, and a repeated `POST` with the same key returns the secret of the same PaymentIntent. 6,000 and 4,000 are paid, the third card is declined and the top-up given up: two `succeeded`, one `failed`, 10,000 in total. Pay 8,000, cancel, and pay another order of 9,000: 1,000 is left |
+| Repeated Stripe events and a reconcile at the same time | One event is sent several times in parallel, once more with a new ID, together with a reconcile and an old failure event. The top-up is `succeeded`, with one entry, and the balance grew once |
+| The answer to the create is lost | The mock creates a PaymentIntent and loses the answer. The client gets `503`, and the top-up is `pending` without an ID. Then `payment_intent.created` binds the ID, or a repeated `POST` gets the same PaymentIntent, or a reconcile after 24 hours (the time is changed) gives `failed` without a new create. There is never more than one PaymentIntent, and the balance does not change |
+| The success webhook is lost | Get the secret, confirm in the mock, suppress `payment_intent.succeeded`. The top-up is `pending` before `reconcile`, and `succeeded` with one credit after it |
+| A cancel races with a confirmation | Confirm in the mock, suppress the webhook, call `/cancel`. Stripe refuses the cancel, and the result is `succeeded` with one credit. In the second branch the cancel is first: `failed`, no money, and a later confirmation is refused |
+| A crash inside a transaction | Stop the operation after the ledger insert and before the commit. There are no partial changes, not even a row in `stripe_events`. Repeat with the same key or `event_id`: the effect is applied once |
+| A repeated key and changed data | A parallel create with one key makes one resource. Another amount, `sku` or order for the same key gives `409`. An old refusal is replayed after a top-up, a new key can pay. A foreign order, a bad signature and a wrong amount do not change the balance |
 
-После каждого сценария независимая проверка перечитывает БД в одном снимке и сверяет все три инварианта раздела 1, включая знак, сумму, порядок и принадлежность проводок. Отдельно проверяется, что `UPDATE`, `DELETE` и `TRUNCATE` на `ledger_entries` отклоняются триггерами и что удержание одного кошелька не блокирует оплату другого. Таймауты и взаимоблокировки считаются провалом проверки даже при успешном автоматическом повторе.
+After every test an independent check reads the database in one snapshot and checks the three invariants of section 1, with sign, amount, order and owner of the entries. Other tests check that `UPDATE`, `DELETE` and `TRUNCATE` on `ledger_entries` are refused and that a held wallet does not block a payment from another one. Timeouts and deadlocks fail the test even if an automatic retry helped. What each file covers and how to run it: [testing.md](testing.md).
 
-Для разбора сбоя достаточно связать в структурированных логах `request_id`, `wallet_id`, `order_id` или `topup_id`, `event_id`, ID PaymentIntent и номер проводки. Полезные сигналы — число `pending` старше порога сверки, события с исходом `mismatch`, время ожидания блокировок и расхождения журнала с балансом. Секреты, токены и данные карты в логи не попадают.
+**Logs.** The service writes plain text lines with `topup_id`, `event_id`, the PaymentIntent ID and the outcome. Order commands are not logged. To investigate a failure faster, the logs should be structured and also have `request_id`, `wallet_id`, `order_id` and the entry number. Useful signals would be the number of `pending` top-ups older than the reconcile limit, events with the outcome `mismatch`, the time spent waiting for locks, and differences between ledger and balance. These are not implemented. Secrets, tokens and card data are not logged.
+
+## 6. Key decisions
+
+- **One lock order for all paths** ([app/services/locking.py](../app/services/locking.py)): the wallet row `FOR UPDATE`, then one order or top-up, then the command result or event. A transaction has no second wallet or order, so there is no waiting cycle. `populate_existing` makes the ORM return the row as it is after the wait, not a cached one.
+- **An append-only ledger with entry numbers** ([app/services/ledger.py](../app/services/ledger.py)): `seq = last_seq + 1`. The balance is stored in the wallet and changes in the same transaction. Partial unique indexes refuse a second `topup` for a top-up and a second `debit` or `refund` for an order. Triggers refuse `UPDATE`, `DELETE` and `TRUNCATE`.
+- **Idempotency through a stored result** ([app/services/orders.py](../app/services/orders.py)): `order_commands` keeps the HTTP code, `result_code` and `effect_seq` of `pay` and `cancel` in the same transaction as the effect. A repeat returns the result, and the snapshot of the order and balance is read again, so a late "paid" does not hide a later refund.
+- **Stripe only outside transactions, the result through one function** ([app/services/topups.py](../app/services/topups.py)): `apply_intent` applies every state that comes from Stripe. Webhook, `reconcile`, a repeated `POST /v1/topups` and `/cancel` go through it. A top-up without a PaymentIntent ID is closed by a second small function, `_fail_if_unbound`.
+- **The secret only for a bound PaymentIntent.** So a customer cannot pay a top-up without an ID, and it may be closed: by `/cancel`, after the 24 hours of the Stripe key (`provider_unbound`), or because the PaymentIntent does not match (`provider_mismatch`). The exception: if `stripe_events` already has a successful payment for this top-up, it stays `pending` until a person looks at it.
+- **The webhook is synchronous.** The signature is checked over the raw bytes, the state comes from the signed `data.object`, and everything is applied in one transaction together with the row in `stripe_events`, which removes repeats and serves as an audit. `204` means "committed". A database error gives `5xx`, and Stripe delivers again.
+- **Two kinds of Stripe errors** ([app/payments/gateway.py](../app/payments/gateway.py)): a definite refusal (400, 402, 404) changes the state. Everything else (network, 5xx, 429, key errors) means "outcome unknown": the state does not change, and the call is repeated with the same key. The automatic retries of the SDK are off.
+- **The mock has one core and two transports** ([stripe_mock/](../stripe_mock)): an HTTP server for Compose, compatible with stripe-python, and a gateway inside the process for the tests.
+
+## 7. Assumptions and known limits
+
+**Assumptions**
+
+- A customer has one wallet in USD, created in advance (`create-wallet`). The owner is `sub` of a verified HS256 token. An external service issues the tokens, and `issue-token` is for development only.
+- The price is fixed when the order is created, from the server catalogue. Payment and refund are for the full amount, and the refund goes to the wallet, not to the card.
+- Delivery is the transition of the order to `fulfilled` in the same database (`/internal/orders/{id}/fulfill`, service token).
+- Stripe test mode only: a PaymentIntent with `livemode: true` is a mismatch.
+
+**Limits**
+
+- **No background scheduler.** A lost webhook is closed only by reconcile: put `python -m app.cli reconcile --older-than 15m` on cron, or call `/internal/topups/{id}/reconcile`. Until then the top-up is `pending`.
+- **`POST /v1/topups` waits for Stripe** (timeout 10 seconds per request to Stripe). If Stripe fails, the client gets `503` and repeats with the same key.
+- **Stripe also saves a `500` under the key.** Then every repeat gets the same `500`, and the top-up stays `pending` until the 24 hours are over. A new top-up with a new key works.
+- **The placeholders in `docker-compose.yml` are public.** With the mock this is fine. With the real Stripe (`STRIPE_API_BASE` is empty) the application refuses to start with them. An empty `STRIPE_WEBHOOK_SECRET` or `SERVICE_TOKEN` is never accepted.
+- **No separate database role for the ledger.** The application and Alembic use one user, so the triggers protect from a wrong query but not from the table owner, who can run `DROP TRIGGER` or `DISABLE TRIGGER`. A superuser, which `wallet` is in Compose, can also set `session_replication_role = replica`. They do not protect from `DROP TABLE` either. Production needs a role with only `SELECT, INSERT` on `ledger_entries`.
+- **Mismatches need a person.** Events with an unknown top-up, a wrong amount or a contradicting result are stored in `stripe_events` with `outcome = 'mismatch'` and logged as `ERROR`. There are no alerts, and no command to credit or close such a top-up: the operator returns the money at Stripe. A bound top-up whose PaymentIntent was changed outside the service stays `pending`.
+- **If a payment does not match and its webhook is lost too**, only the log and the `pending` top-up show it, because `stripe_events` stores webhooks only. If the top-up has no PaymentIntent ID and nothing asks Stripe within 24 hours, it even closes as `provider_unbound`.
+- **`stripe_events.topup_id` has no index.** The table is scanned when a top-up without a PaymentIntent ID is closed. This is rare, but the scan grows with the table.
+- **Little to observe.** Text logs `time level logger message` on stdout, and an `X-Request-ID` header in the answer, which is not in the log lines. No metrics, no rate limits.
+- **The mock covers only the used part of Stripe** (PaymentIntent create, read, cancel, confirm, `processing`, a declined card). 3-D Secure (`requires_action`) is not modelled separately: for the service it is one more unfinished state.
+- **The path with the real Stripe has no automatic tests** ([operations.md](operations.md#real-stripe-test-keys)).
+- **A refund or dispute at Stripe does not reduce the wallet.** `charge.refunded` and `charge.dispute.*` get `204`, but they are not handled and not stored. If somebody returns the money to the card from the Stripe Dashboard, the customer keeps the balance.
+- **Abandoned top-ups do not close by themselves**, and every reconcile makes a request to Stripe for each `pending` top-up older than the limit. A lock timeout on one wallet (`database_busy`) stops the whole CLI run, and the next run does the rest.
+- **An `sk_live_` key is not refused at the start.** It cannot take money: every top-up ends as `provider_mismatch` without a secret.
+- **Above READ COMMITTED more transactions are re-run**, and with the default 3 attempts a burst on one wallet gives `503` ([testing.md](testing.md#isolation-levels)).
+- No partial refunds, no withdrawals, no other currencies.
+
+## 8. Project layout
+
+```text
+app/
+  main.py              create_app(): lifespan, error handlers, routers
+  config.py            settings from the environment (pydantic-settings)
+  db.py                pool, transaction with re-runs (40P01, 40001, 23505), read snapshot
+  models.py            tables and constraints (section 1)
+  auth.py              HS256 customer tokens, service token
+  catalog.py, schemas.py, errors.py
+  api/                 wallet, topups, orders, internal, webhooks
+  services/            locking, ledger, orders, topups, wallet, pages
+  payments/            gateway contract and its implementation with stripe-python
+  cli.py               reconcile, create-wallet, issue-token
+stripe_mock/           core (state and events), server (HTTP), gateway (in the process)
+migrations/            Alembic: 0001 has the schema, partial indexes and the ledger trigger, 0002 refuses TRUNCATE
+tests/                 integration and concurrency tests; support/ has barriers, invariants, a client
+scripts/demo.sh        the tests in a throwaway Docker stack
+scripts/smoke.py       the main scenario against the Compose stack
+```

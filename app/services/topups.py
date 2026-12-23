@@ -1,8 +1,9 @@
 """Top-ups through Stripe PaymentIntents (docs/architecture.md, section 4).
 
 Stripe is only ever called outside a database transaction. Its answer is then applied by
-`apply_intent`, the single function that moves a top-up out of `pending`; the webhook, reconcile,
-a repeated POST and cancel all go through it, under the wallet -> top-up -> event lock order.
+`apply_intent`; the webhook, reconcile, a repeated POST and cancel all go through it, under the
+wallet -> top-up -> event lock order. Only a top-up without a PaymentIntent is closed elsewhere,
+in `_fail_if_unbound`.
 """
 
 import logging

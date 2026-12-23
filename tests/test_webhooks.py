@@ -224,7 +224,7 @@ async def test_mispaid_unbound_topup_is_not_closed_as_failed(
     assert (r.status_code, r.json()["status"], r.json()["failure_code"]) == (200, "pending", None)
     assert await customer.balance() == 0
 
-    # The query from README section 9: the operator gets from the top-up to the payment at Stripe.
+    # The query from docs/operations.md: the operator gets from the top-up to the payment at Stripe.
     async with stack.engine.connect() as conn:
         found = (await conn.execute(
             text("SELECT intent_id FROM stripe_events WHERE outcome = 'mismatch' AND topup_id = :id"), {"id": topup_id}

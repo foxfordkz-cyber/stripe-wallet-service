@@ -72,7 +72,7 @@ async def test_ledger_rejects_truncate(stack: Stack, customer: Customer, stateme
     ],
 )
 async def test_known_limit_table_owner_can_bypass_the_trigger(stack: Stack, customer: Customer, bypass: str) -> None:
-    """The triggers stop a wrong query, not the role that owns the table (README, section 7)."""
+    """The triggers stop a wrong query, not the role that owns the table (docs/architecture.md, section 7)."""
     await customer.fund(1_000)
     async with stack.engine.connect() as conn:  # never committed
         await conn.execute(text(bypass))

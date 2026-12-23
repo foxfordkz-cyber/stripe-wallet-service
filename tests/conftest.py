@@ -53,6 +53,9 @@ SERVICE_TOKEN = "test-service-token"
 READ_COMMITTED = "read committed"
 ISOLATION_LEVELS = (READ_COMMITTED, "repeatable read", "serializable")
 ISOLATION = os.environ.get("TEST_ISOLATION", READ_COMMITTED).strip().lower()
+# Above READ COMMITTED every commit on a wallet re-runs all the transactions that wait for it, so the
+# burst test uses up the default 3 attempts and gets 503. TX_RETRY_ATTEMPTS=3 shows that.
+TX_RETRY_ATTEMPTS = int(os.environ.get("TX_RETRY_ATTEMPTS") or (3 if ISOLATION == READ_COMMITTED else 30))
 
 
 def _run_in_thread(coro_factory: Callable[[], Awaitable[None]]) -> None:
@@ -119,6 +122,7 @@ def settings(database_url: str) -> Settings:
         db_max_overflow=50,
         db_pool_timeout_s=15,
         db_lock_timeout_ms=10_000,
+        tx_retry_attempts=TX_RETRY_ATTEMPTS,
     )
 
 

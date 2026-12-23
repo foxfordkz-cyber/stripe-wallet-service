@@ -1,7 +1,8 @@
 """Engine, sessions and the transaction runner.
 
 Every write runs through `run_transaction`: one fresh AsyncSession per attempt, one
-READ COMMITTED transaction, commit before the result is returned. A deadlock (40P01),
+transaction at the server's default isolation level (READ COMMITTED unless somebody changed
+it; the tests run at all three), commit before the result is returned. A deadlock (40P01),
 serialization failure (40001) or unique conflict (23505) re-runs the whole function with
 jitter; lock/statement timeouts and exhausted retries surface as `DatabaseBusy` (HTTP 503).
 """

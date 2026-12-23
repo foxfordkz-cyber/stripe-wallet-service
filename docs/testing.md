@@ -1,0 +1,101 @@
+# Tests
+
+The numbers here come from commands that are given next to them.
+
+## The demo script
+
+[`scripts/demo.sh`](../scripts/demo.sh) needs Docker with Compose v2 and bash. It starts a throwaway stack ([`scripts/demo/compose.yml`](../scripts/demo/compose.yml)): PostgreSQL 17 and a Python 3.12 test image, under a unique Compose project. It has no published ports, keeps its data in memory (tmpfs), and uses an internal network without internet access, the in-process Stripe mock and no real keys. It does not read `DATABASE_URL`, `TEST_DATABASE_URL` or `.env` of the host.
+
+It waits for a `pg_isready` health check, runs `alembic upgrade head` and `alembic check`, runs pytest, removes everything it created, and exits with the code of pytest. A database that never becomes ready is also a failure.
+
+| Command | What it runs |
+| --- | --- |
+| `scripts/demo.sh` | $100 against two orders of $80: 3 tests |
+| `scripts/demo.sh --full` | All 150 tests at READ COMMITTED |
+| `scripts/demo.sh --isolation "repeatable read"` | All 150 tests at another isolation level (also `serializable`) |
+| `scripts/demo.sh -- ARGS` | pytest with your arguments |
+
+[CI](../.github/workflows/ci.yml) runs `ruff check .`, the first two commands, and the third one for both levels. It runs on every pull request and on every push to `main`.
+
+The first two commands together took 69 seconds in CI with the image download (job `transaction-guarantees` of [this run](https://github.com/foxfordkz-cyber/stripe-wallet-service/actions/runs/51393349742)).
+
+## Without the demo script
+
+```bash
+docker compose up -d db     # only PostgreSQL is needed
+.venv/bin/pytest            # Windows: .venv\Scripts\python -m pytest
+.venv/bin/ruff check .
+```
+
+- The tests create their own database `wallet_test` (`DROP ... WITH (FORCE)`, then `CREATE`) and run the Alembic migrations on it. The main database `wallet` is not touched. `TEST_DATABASE_URL` sets another address.
+- Before the first connection [`tests/support/safety.py`](../tests/support/safety.py) checks that the database may be dropped: it is PostgreSQL, the name ends in `_test`, the host is local (`127.0.0.1`, `localhost`, `::1`, a socket) or exactly the one in `TEST_DATABASE_ALLOW_HOST`, and it is not the database from `DATABASE_URL`. Otherwise pytest stops with code 4 and nothing is touched.
+- Use `127.0.0.1`, not `localhost`. On Windows `localhost` tries `::1` first, Docker listens on IPv4 only, and every new connection waits about 2 seconds.
+- The application runs in the same process (ASGI), so a test can pause a transaction in the middle. Every request still has its own `AsyncSession` and its own connection from the pool, so the races use real PostgreSQL locks. The Stripe mock is in the process too. Its signed webhooks go through the real `/webhooks/stripe` route and the signature check.
+
+## What is checked after every test
+
+[`tests/conftest.py`](../tests/conftest.py) and [`tests/support/invariants.py`](../tests/support/invariants.py) check the whole database in one REPEATABLE READ snapshot:
+
+- `balance_cents = SUM(delta_cents)` and no negative balance, for every wallet;
+- the entries are numbered `1..last_seq` without gaps;
+- a `succeeded` top-up has exactly one credit of its amount, a `pending` or `failed` one has none, and every entry belongs to its own wallet;
+- the entries and the version of every order match its status: `created` has none, `paid` and `fulfilled` have one `debit`, `cancelled` has a `debit` and then a `refund`, and the amounts equal the price;
+- every stored command result points at an entry of the right kind;
+- no transaction was re-run because of a deadlock or a lock timeout, and at READ COMMITTED also not because of a serialization failure. A re-run fails the test even if it helped.
+
+## $100 against two orders of $80
+
+A customer with $100 presses "Pay" on two orders of $80 from a phone and a laptop almost at the same time. Code that reads the balance, checks it and then subtracts lets both payments through, because both transactions read $100.
+
+[`test_two_80_orders_against_100_deterministic`](../tests/test_orders_race.py) builds exactly this race, without relying on luck:
+
+1. It tops up the wallet with 10,000 cents through the full Stripe path (PaymentIntent, confirmation, signed webhook) and creates two orders of 8,000.
+2. It starts the payment of order A and stops that transaction right after `SELECT ... FOR UPDATE` on the wallet (`Gate` in [`tests/support/sync.py`](../tests/support/sync.py)). It remembers the PID of its backend.
+3. It starts the payment of order B and waits until `pg_blocking_pids` shows that PostgreSQL holds B behind the lock of A (`wait_blocked_by` in the same file).
+4. It lets A go and checks both answers: A is `200 paid`, B is `409 insufficient_funds` with a balance of 2,000 in its snapshot, order B is still `created`, and the ledger has one `debit` of -8,000, which belongs to A.
+5. The parameter `[B]` repeats this in the other order. `test_two_80_orders_against_100_free_race` starts both payments behind a barrier 15 times without a chosen winner.
+
+```bash
+scripts/demo.sh
+.venv/bin/pytest tests/test_orders_race.py -k two_80 -v     # with your own PostgreSQL
+```
+
+**Does the test catch the mistake?** Remove the lock: in `_locked` in [`app/services/locking.py`](../app/services/locking.py) replace `stmt.with_for_update().execution_options` by `stmt.execution_options` and run `pytest tests/test_orders_race.py`. Then 11 of the 14 tests fail: all ten that wait for a blocked backend, with `expected 1 backend(s) blocked by pid ..., got []`, and the burst of parallel requests. Each of the ten waits 10 seconds for the block, so this takes about two minutes.
+
+The free races stay green without the lock, and this is expected: a second line of defence still stops the double payment. Both transactions try to insert an entry with the same `(wallet_id, seq = last_seq + 1)`, the second one gets a primary key conflict, runs again, reads the new balance and refuses. So the lock order is proved by the deterministic tests, and the unique indexes with `CHECK (balance_cents >= 0)` are insurance against a mistake in the code.
+
+## Isolation levels
+
+The service does not set an isolation level for its writes, so they run at the server default, `default_transaction_isolation`. The design relies on READ COMMITTED: after waiting for `FOR UPDATE`, the next statement sees what the other transaction committed. At REPEATABLE READ and SERIALIZABLE the snapshot is taken by the first statement and can be [older than the lock](https://www.postgresql.org/docs/17/applevel-consistency.html#NON-SERIALIZABLE-CONSISTENCY).
+
+`TEST_ISOLATION` sets the level of the test database, and the test stand checks that the connections of the application really have it. At the two stricter levels the tests showed two things.
+
+1. **A real fault, fixed.** A `/cancel` waited for the wallet lock while a webhook recorded a payment with a wrong amount for the same top-up. The webhook only locked the wallet and top-up rows and did not change them, so PostgreSQL let the cancel go on with its old snapshot. It did not see the payment and answered `failed`. At SERIALIZABLE PostgreSQL found the conflict itself, at REPEATABLE READ it did not. Now the webhook changes the top-up row (`updated_at`), so the waiting transaction is re-run and sees the payment. Test: [`test_cancel_waiting_behind_a_mispaid_event_does_not_close_the_topup`](../tests/test_webhooks.py).
+2. **More retries are needed.** When a transaction changes a wallet, all transactions that wait for this wallet get `40001` and run again. With the default 3 attempts the burst test ends with `503 database_busy` for some requests. No money is lost or doubled, and the client may repeat with the same key. The test stand uses 30 attempts at these levels. The first line below shows the `503`, the second one passes:
+
+```bash
+TEST_ISOLATION="repeatable read" TX_RETRY_ATTEMPTS=3 .venv/bin/pytest tests/test_orders_race.py -k burst
+TEST_ISOLATION="repeatable read" .venv/bin/pytest tests/test_orders_race.py -k burst
+```
+
+The run before the fixes is [51392518065](https://github.com/foxfordkz-cyber/stripe-wallet-service/actions/runs/51392518065), the first one after them is [51393349742](https://github.com/foxfordkz-cyber/stripe-wallet-service/actions/runs/51393349742). READ COMMITTED stays the recommended level.
+
+Not tested: at SERIALIZABLE PostgreSQL may also cancel one of the short reads without a lock that find the wallet of a webhook. They are not retried. The webhook would get a `5xx`, and Stripe would send it again.
+
+## What each file checks
+
+`pytest --collect-only -q` lists all tests.
+
+| File | Tests | What it checks |
+| --- | --- | --- |
+| [test_orders_race.py](../tests/test_orders_race.py) | 14 | $100 against two orders of $80, in both orders and in 15 free races. `pay` with `cancel` in all three outcomes and in a free race. A repeated payment against the first cancel. `cancel` with `fulfill`. A held wallet does not slow another one. A burst of 64 and then 32 parallel requests on 4 wallets |
+| [test_orders_idempotency.py](../tests/test_orders_idempotency.py) | 11 | Repeats from one and two devices, a lost answer (the repeat returns the result with a fresh snapshot), a double cancel and spending the refund, `409 idempotency_conflict`, a foreign order is `404` before the key check, an old refusal is replayed, a new key works after a top-up |
+| [test_topups.py](../tests/test_topups.py) | 23 | The secret comes only after binding, amounts are checked without rounding, a closed page and three top-ups, a declined card and a second card, `processing`, Stripe unavailable and a final refusal, cancel of an unbound top-up, no secret for a PaymentIntent that does not match, cancel against a confirmation, pages and ownership |
+| [test_webhooks.py](../tests/test_webhooks.py) | 29 | A wrong, foreign, old or missing signature gives `400` and changes nothing. Repeats, a new event ID, a parallel reconcile and an old `payment_failed` give one credit. Late events. Signed events that do not match (amount, `amount_received`, currency, `livemode`, another PaymentIntent) move no money. A mispaid top-up is not closed as `failed`, and its retry returns no secret. `payment_intent.created` restores the binding |
+| [test_reconcile.py](../tests/test_reconcile.py) | 11 | A lost webhook, `processing` without webhooks, a lost create answer (repeat with the same Stripe key), the 24-hour window (`provider_unbound` without a second create), the batch run of the CLI, also with many abandoned top-ups and with Stripe down |
+| [test_ledger_immutability.py](../tests/test_ledger_immutability.py) | 11 | Triggers refuse `UPDATE`, `DELETE` and `TRUNCATE`, and how the table owner can bypass them. The database refuses a second credit and a negative balance. A crash after the ledger insert and before the commit (in a payment and in a webhook) leaves no trace, and a retry applies the effect once |
+| [test_migrations.py](../tests/test_migrations.py) | 1 | Migration `0002` on a database with entries: up, down, up again and down to an empty schema. The rows do not change |
+| [test_security.py](../tests/test_security.py) | 38 | Wallets are separated (foreign orders and top-ups are `404`, a foreign cursor is empty), signatures cover the raw bytes, `/internal/*` needs the exact service token, `/control/*` is not in the API, no start with empty or placeholder secrets and real Stripe, no secrets in logs and error bodies, `no-store`, broken cursors give `422`, amount limits |
+| [test_db_safety.py](../tests/test_db_safety.py) | 12 | The guard of the test database accepts only a disposable `*_test` on a local or named host, and refuses `wallet`, `postgres`, names with quotes, remote hosts, other databases than PostgreSQL and the address from `DATABASE_URL` |
+
+The number of tests over time, from `pytest --collect-only -q` on each commit: 71 at `ce32a18`, 110 at `c5b6616` and `9a8dbb4`, 122 after pull request #1 (`82db4fa`), 142 after #6 (`754bed2`), 150 now. Older versions of the README also said 109; that number was one too low.

@@ -1,8 +1,9 @@
 """Top-ups through Stripe PaymentIntents (docs/architecture.md, section 4).
 
 Stripe is only ever called outside a database transaction. Its answer is then applied by
-`apply_intent`, the single function that moves a top-up out of `pending`; the webhook, reconcile,
-a repeated POST and cancel all go through it, under the wallet -> top-up -> event lock order.
+`apply_intent`; the webhook, reconcile, a repeated POST and cancel all go through it, under the
+wallet -> top-up -> event lock order. Only a top-up without a PaymentIntent is closed elsewhere,
+in `_fail_if_unbound`.
 """
 
 import logging
@@ -90,7 +91,7 @@ class TopupService:
         created, topup = await self.db.run_transaction(tx)
         if topup.status != "pending":
             return created, topup, None
-        topup, intent = await self._sync(topup)
+        topup, intent = await self._sync(topup, first_attempt=created)
         secret = intent.client_secret if intent and topup.status == "pending" and intent.confirmable else None
         return created, topup, secret
 
@@ -172,10 +173,11 @@ class TopupService:
                 return results
             page_stmt = stmt.where(tuple_(Topup.created_at, Topup.id) > tuple_(*page[-1]))
 
-    async def _sync(self, topup: Topup) -> tuple[Topup, IntentSnapshot | None]:
+    async def _sync(self, topup: Topup, *, first_attempt: bool = False) -> tuple[Topup, IntentSnapshot | None]:
         """Bring a pending top-up in line with Stripe: create (same key) or fetch its
         PaymentIntent outside any transaction, then apply the state."""
-        if topup.stripe_payment_intent_id is None:
+        unbound = topup.stripe_payment_intent_id is None
+        if unbound:
             if utcnow() - topup.created_at >= self.settings.stripe_idempotency_window:
                 # Stripe may have forgotten the key: never create blindly after the window.
                 return await self._fail_if_unbound(topup, "provider_unbound"), None
@@ -206,6 +208,10 @@ class TopupService:
             # unbound, the customer has no way to pay it, so it ends here instead of staying `pending`
             # until the key window closes. A bound one stays pending for manual review.
             return await self._fail_if_unbound(topup, "provider_mismatch"), None
+        if unbound and not first_attempt and topup.status == "pending":
+            # Stripe answers a repeated create with its saved first response, so `intent` may be older
+            # than a payment. It was good enough to bind the ID; now read the current state by that ID.
+            return await self._sync(topup)
         return topup, intent
 
     async def _fail_if_unbound(self, topup: Topup, failure_code: str) -> Topup:
@@ -288,13 +294,18 @@ class TopupService:
             topup = await lock_topup(session, wallet_id, topup_id)
             if event is not None and await session.get(StripeEvent, event.id) is not None:
                 return topup, "duplicate"
-            outcome, detail = await self._transition(session, wallet, topup, intent)
+            outcome, detail = await self._transition(session, wallet, topup, intent, event)
             if event is not None:
                 session.add(
                     StripeEvent(event_id=event.id, event_type=event.type, intent_id=intent.id, topup_id=topup.id,
                                 outcome=outcome, detail=detail)
                 )
             if outcome == "mismatch":
+                if event is not None and topup.status == "pending":
+                    # Change the row, not only lock it. Above READ COMMITTED a transaction that waited for
+                    # our locks keeps its older snapshot and would miss the event; a changed row makes
+                    # PostgreSQL re-run it (`_fail_if_unbound` decides by the recorded events).
+                    _touch(topup)
                 log.error("intent mismatch topup_id=%s intent_id=%s event_id=%s: %s",
                           topup.id, intent.id, event.id if event else None, detail)
             return topup, outcome
@@ -316,7 +327,7 @@ class TopupService:
         return None
 
     async def _transition(
-        self, session: AsyncSession, wallet: Wallet, topup: Topup, intent: IntentSnapshot
+        self, session: AsyncSession, wallet: Wallet, topup: Topup, intent: IntentSnapshot, event: EventRef | None
     ) -> tuple[str, str | None]:
         problem = self._mismatch(topup, intent)
         if problem:
@@ -346,7 +357,10 @@ class TopupService:
             return "applied", None
 
         # Still in progress: waiting for a card, 3-D Secure, confirmation or `processing`.
-        if intent.last_payment_error_code != topup.failure_code:
+        # `created` describes the intent before any payment attempt; arriving late, it must not erase
+        # the reason of a decline.
+        is_created_event = event is not None and event.type == "payment_intent.created"
+        if not is_created_event and intent.last_payment_error_code != topup.failure_code:
             topup.failure_code = intent.last_payment_error_code
             changed = True
         if changed:

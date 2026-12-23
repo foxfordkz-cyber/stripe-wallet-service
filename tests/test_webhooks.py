@@ -1,11 +1,14 @@
 """Stripe webhook: signature, synchronous apply, deduplication, ordering, mismatches."""
 
+import asyncio
 import time
 import uuid
 
 import pytest
 from sqlalchemy import text
 
+from app.payments.gateway import IntentSnapshot, ProviderUnavailable
+from app.services.locking import set_after_wallet_lock_hook
 from tests.conftest import Stack
 from tests.support.customer import Customer
 from tests.support.events import (
@@ -16,7 +19,7 @@ from tests.support.events import (
     post_event,
     topup_row,
 )
-from tests.support.sync import free_race
+from tests.support.sync import Gate, free_race, gather_all, wait_blocked_by
 
 
 async def pending_confirmed(stack: Stack, customer: Customer, amount: int = 5_000) -> tuple[dict, str]:
@@ -221,9 +224,100 @@ async def test_mispaid_unbound_topup_is_not_closed_as_failed(
     assert (r.status_code, r.json()["status"], r.json()["failure_code"]) == (200, "pending", None)
     assert await customer.balance() == 0
 
-    # The query from README section 9: the operator gets from the top-up to the payment at Stripe.
+    # The query from docs/operations.md: the operator gets from the top-up to the payment at Stripe.
     async with stack.engine.connect() as conn:
         found = (await conn.execute(
             text("SELECT intent_id FROM stripe_events WHERE outcome = 'mismatch' AND topup_id = :id"), {"id": topup_id}
         )).scalars().all()
     assert found == [intent["id"]]
+
+
+async def lost_create(stack: Stack, customer: Customer, amount: int, key: str) -> tuple[str, dict]:
+    """Stripe created the PaymentIntent, but its answer and the webhook are lost: an unbound top-up."""
+    stack.stripe.webhook_mode = "suppress"
+    stack.stripe.fail_next_create = "lose_response"
+    assert (await customer.create_topup(amount, key)).status_code == 503
+    topup_id = (await customer.http.get("/v1/topups", headers=customer.auth)).json()["items"][0]["id"]
+    (intent,) = intents_for_topup(stack.stripe, topup_id)
+    return topup_id, intent
+
+
+async def test_cancel_waiting_behind_a_mispaid_event_does_not_close_the_topup(stack: Stack, customer: Customer) -> None:
+    """The cancel waits for the wallet lock while the event of a mispaid PaymentIntent commits. Above
+    READ COMMITTED its snapshot is older than that commit, so without a conflict on the top-up row it
+    would not see the event and would answer `failed` although money arrived."""
+    topup_id, intent = await lost_create(stack, customer, 5_000, str(uuid.uuid4()))
+    intent.update(status="succeeded", amount_received=1)
+
+    gate = Gate("topup_apply", customer.wallet_id)
+    set_after_wallet_lock_hook(gate)
+    event = asyncio.create_task(post_event(stack.http, make_event("payment_intent.succeeded", intent)))
+    pid = await gate.wait_locked()
+    cancel = asyncio.create_task(customer.cancel_topup(topup_id))
+    await wait_blocked_by(stack.engine, pid)
+    gate.release.set()
+    r_event, r_cancel = await gather_all(event, cancel)
+
+    assert r_event.status_code == 204
+    assert (r_cancel.status_code, r_cancel.json()["status"], r_cancel.json()["failure_code"]) == (200, "pending", None)
+    assert [row[2] for row in await event_rows(stack.engine, intent["id"])] == ["mismatch"]
+
+
+async def test_late_created_event_does_not_erase_the_decline_reason(stack: Stack, customer: Customer) -> None:
+    """Stripe does not promise the order of events."""
+    stack.stripe.webhook_mode = "suppress"
+    created = (await customer.create_topup(3_000)).json()
+    intent_id = await customer.confirm(created, "decline")
+    for event_type in ("payment_intent.payment_failed", "payment_intent.created"):
+        event = find_event(stack.stripe, intent_id, event_type)
+        assert (await post_event(stack.http, event)).status_code == 204
+    topup = await customer.topup(created["id"])
+    assert (topup["status"], topup["failure_code"]) == ("pending", "generic_decline")
+
+
+@pytest.mark.parametrize("webhook", ["delivered", "lost"])
+@pytest.mark.parametrize("paid", [{"amount_received": 1}, {"amount": 4_000, "amount_received": 4_000}])
+async def test_retry_of_a_mispaid_topup_never_returns_the_secret(
+    stack: Stack, customer: Customer, paid: dict, webhook: str
+) -> None:
+    """Stripe answers a repeated create with its saved first response, so the client's retry gets the
+    PaymentIntent as it was before the payment. The secret of a paid one must not be handed out."""
+    key = str(uuid.uuid4())
+    topup_id, intent = await lost_create(stack, customer, 5_000, key)
+    intent.update(status="succeeded", **paid)
+    if webhook == "delivered":
+        assert (await post_event(stack.http, make_event("payment_intent.succeeded", intent))).status_code == 204
+
+    for _ in range(2):
+        r = await customer.create_topup(5_000, key)
+        assert (r.status_code, r.json()["status"], r.json()["client_secret"]) == (200, "pending", None)
+    assert await customer.balance() == 0
+    # Money arrived, so it still must not be closed as `failed`.
+    assert (await customer.cancel_topup(topup_id)).json()["status"] == "pending"
+
+
+async def test_retry_of_a_paid_unbound_topup_credits_it(stack: Stack, customer: Customer) -> None:
+    key = str(uuid.uuid4())
+    _, intent = await lost_create(stack, customer, 5_000, key)
+    intent.update(status="succeeded", amount_received=5_000)
+    r = await customer.create_topup(5_000, key)
+    assert (r.status_code, r.json()["status"], r.json()["client_secret"]) == (200, "succeeded", None)
+    assert await customer.balance() == 5_000
+
+
+async def test_retry_without_the_current_state_returns_no_secret(
+    stack: Stack, customer: Customer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stripe answers the repeated create but not the read after it: 503, and the next retry goes on."""
+    key = str(uuid.uuid4())
+    _, intent = await lost_create(stack, customer, 5_000, key)
+
+    async def down(intent_id: str) -> IntentSnapshot:
+        raise ProviderUnavailable("injected outage")
+
+    monkeypatch.setattr(stack.services.topups.gateway, "retrieve_intent", down)
+    r = await customer.create_topup(5_000, key)
+    assert (r.status_code, r.json()["error"]["code"]) == (503, "provider_unavailable")
+    monkeypatch.undo()
+    r = await customer.create_topup(5_000, key)
+    assert (r.status_code, r.json()["client_secret"]) == (200, intent["client_secret"])

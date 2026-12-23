@@ -1,0 +1,135 @@
+# Running and operating the service
+
+The commands are for bash. On Windows use `.venv\Scripts\python` instead of `.venv/bin/python`, `curl.exe` instead of `curl`, and `$TOKEN = docker compose exec -T api ...` to save the token.
+
+## Start with the Stripe mock
+
+You need Docker with Compose v2. Python 3.12 is needed only for the smoke script and the tests.
+
+```bash
+docker compose --profile mock up -d --build
+```
+
+This starts `db` (PostgreSQL 17, 512 MB), `migrate` (runs `alembic upgrade head` and exits), `api` (port 8000) and `stripe-mock` (port 12111). The ports are open on `127.0.0.1` only. The secrets are placeholders from `docker-compose.yml`; to change them, copy `.env.example` to `.env`.
+
+The main scenario in one command. It creates a new customer, tops up, pays and cancels an order:
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -e ".[dev]"
+.venv/bin/python scripts/smoke.py
+```
+
+The end of the output:
+
+```text
+OK   200 GET  /v1/wallet
+OK       balance 10000, last_seq 3
+OK   200 GET  /v1/wallet/entries
+         history: [(3, 'refund', 8000), (2, 'debit', -8000), (1, 'topup', 10000)]
+OK       refund, debit, topup
+SMOKE PASSED
+```
+
+The API description (OpenAPI) is at http://127.0.0.1:8000/docs. To stop: `docker compose --profile mock down`, with `-v` to delete the data.
+
+## The main scenario by hand
+
+Wallets are created in advance, and customer tokens come from an external auth service. For development the CLI does both:
+
+```bash
+docker compose exec api python -m app.cli create-wallet --owner alice
+TOKEN=$(docker compose exec -T api python -m app.cli issue-token --owner alice)
+```
+
+| Step | Request | What you see |
+| --- | --- | --- |
+| 1. Top up | `POST /v1/topups` `{"amount_cents": 10000}` with `Idempotency-Key` | `201`, `status: pending`, `client_secret`. A repeat with the same key gives `200` and the secret of the same PaymentIntent |
+| 2. Pay by card | In production Stripe.js does it. On the mock: `POST :12111/control/payment_intents/{pi}/confirm` `{"client_secret": "...", "outcome": "succeed"}`, where `pi` is the part of the secret before `_secret_` | The mock sends a signed `payment_intent.succeeded` to `/webhooks/stripe` |
+| 3. Check | `GET /v1/topups/{id}`, `GET /v1/wallet` | `succeeded`, `balance_cents: 10000` |
+| 4. Order | `POST /v1/orders` `{"sku": "ebook-basic"}` with a key | `201`, price 8000 from the server catalogue ([app/catalog.py](../app/catalog.py)) |
+| 5. Pay | `POST /v1/orders/{id}/pay` with a key | `200 paid`, `effect_seq`, balance 2000 |
+| 6. Cancel | `POST /v1/orders/{id}/cancel` with a key | `200 refunded`, balance 10000 |
+| 7. History | `GET /v1/wallet/entries`, `GET /v1/orders/{id}` | `topup +10000`, `debit -8000`, `refund +8000` |
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/v1/topups \
+  -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: $(uuidgen)" \
+  -H "Content-Type: application/json" -d '{"amount_cents": 10000}'
+```
+
+The mock can also break things on purpose:
+
+| Request to `:12111` | Effect |
+| --- | --- |
+| `POST /control/webhooks {"mode": "suppress"}` | Webhooks are lost. `"deliver"` turns them on again, `"delay_s"` delays them |
+| `POST /control/faults {"fail_next_create": "lose_response"}` | The next create works but its answer is lost. Also `"unavailable"` and `"reject"` |
+| `POST /control/payment_intents/{pi}/confirm` with `"outcome": "decline"` or `"processing"` | The card is declined, or the payment stays in progress |
+| `POST /control/payment_intents/{pi}/finish_processing` | Ends a payment in progress |
+| `GET /control/events` | All events and whether they were delivered |
+| `POST /control/events/{id}/redeliver {"new_id": true}` | Sends an event again, here under a new ID |
+
+A lost webhook is repaired by `POST /internal/topups/{id}/reconcile` with `Authorization: Bearer <SERVICE_TOKEN>`.
+
+## Real Stripe test keys
+
+This way uses the same gateway code ([app/payments/stripe_gateway.py](../app/payments/stripe_gateway.py)) as Compose with the mock, because the mock speaks the HTTP protocol of the Stripe SDK. It was not run against the real Stripe in automatic tests. You need your own `sk_test_` key.
+
+1. Install the [Stripe CLI](https://docs.stripe.com/stripe-cli) and run `stripe login`.
+2. Forward the webhooks and copy the `whsec_...` that it prints:
+   ```bash
+   stripe listen --forward-to 127.0.0.1:8000/webhooks/stripe --events payment_intent.created,payment_intent.processing,payment_intent.succeeded,payment_intent.payment_failed,payment_intent.canceled
+   ```
+3. Copy `.env.example` to `.env` and set:
+   ```ini
+   # A test key only: the service treats a livemode payment as a mismatch.
+   STRIPE_API_KEY=sk_test_...
+   # From stripe listen.
+   STRIPE_WEBHOOK_SECRET=whsec_...
+   # Empty means api.stripe.com: the first one for the CLI on the host, the second one for the containers.
+   STRIPE_API_BASE=
+   CONTAINER_STRIPE_API_BASE=
+   # At least 32 bytes, for example: python -c "import secrets; print(secrets.token_urlsafe(48))"
+   JWT_SECRET=
+   # Any random string.
+   SERVICE_TOKEN=
+   ```
+   With the real Stripe the service does not start if the webhook secret, `JWT_SECRET` or `SERVICE_TOKEN` is still a placeholder from `docker-compose.yml`. They are public, and with them anybody could issue a customer token or call `/internal/*`.
+4. Start the stack without the mock profile: `docker compose up -d --build`.
+5. Create a top-up (step 1 above). Without a frontend, confirm the PaymentIntent with a test card from the server side:
+   ```bash
+   stripe payment_intents confirm pi_... --payment-method pm_card_visa
+   ```
+   For a declined card use `pm_card_chargeDeclined`. After the webhook arrives, `GET /v1/topups/{id}` shows `succeeded` and the balance grows.
+
+## Settings
+
+The code has no defaults for `DATABASE_URL`, `STRIPE_API_KEY`, `STRIPE_WEBHOOK_SECRET`, `JWT_SECRET` and `SERVICE_TOKEN`. The values below for them come from `docker-compose.yml`.
+
+| Variable | Meaning | Default |
+| --- | --- | --- |
+| `DATABASE_URL` | `postgresql+asyncpg://...` for the application and Alembic | Compose builds it from `POSTGRES_*` |
+| `STRIPE_API_KEY` | `sk_test_...` only | `sk_test_mock` |
+| `STRIPE_WEBHOOK_SECRET` | Secret of the webhook signature (`whsec_...`) | `whsec_dev_only` |
+| `STRIPE_API_BASE`, `CONTAINER_STRIPE_API_BASE` | Address of the Stripe API for the host and for the containers; empty means `api.stripe.com` | In Compose the mock, `http://stripe-mock:12111` |
+| `JWT_SECRET` | HS256, at least 32 bytes, checked at the start | A placeholder |
+| `SERVICE_TOKEN` | Token for `/internal/*` | `dev-only-service-token` |
+| `DB_LOCK_TIMEOUT_MS`, `DB_STATEMENT_TIMEOUT_MS`, `DB_POOL_SIZE`, `TX_RETRY_ATTEMPTS` | Limits for a burst of requests | 5000, 15000, 10, 3 |
+| `API_PORT`, `POSTGRES_PORT`, `STRIPE_MOCK_PORT` | Ports on `127.0.0.1` | 8000, 5432, 12111 |
+| `TEST_DATABASE_URL` | Database of the tests, dropped and created again | `...@127.0.0.1:5432/wallet_test` |
+| `TEST_DATABASE_ALLOW_HOST` | A host that is not local on which the tests may drop a `*_test` database; the demo stack sets `db` | Not set |
+| `TEST_ISOLATION` | Isolation level of the test database | `read committed` |
+
+`docker-compose.yml` does not pass the `DB_*` and `TX_*` limits to the containers. To change them there, add them to `x-app-env`. If the database runs at REPEATABLE READ or SERIALIZABLE, raise `TX_RETRY_ATTEMPTS`; see [testing.md](testing.md#isolation-levels).
+
+## Daily work
+
+- **Migrations.** The `migrate` service runs `alembic upgrade head` before `api` starts. For a new migration run `alembic revision -m "..."` (the template is `migrations/script.py.mako`), then `alembic check` must say "No new upgrade operations detected".
+- **Reconcile.** `docker compose exec api python -m app.cli reconcile --older-than 15m` goes through all `pending` top-ups older than the limit and prints `topup_id status` for each. The exit code is 1 if Stripe was not available. Put it on cron: there is no scheduler in the service.
+- **What to look at when something is wrong.** `stripe_events` with `outcome = 'mismatch'`, `topups` that are `pending` for longer than the reconcile limit, `failure_code` of top-ups, and the `WARNING` and `ERROR` lines of the `wallet.topups` logger. Secrets, tokens and card data are not written to the logs.
+- **Find a payment that was not credited.** `intent_id` is the PaymentIntent at Stripe:
+  ```sql
+  SELECT created_at, topup_id, intent_id, event_type, detail
+  FROM stripe_events WHERE outcome = 'mismatch' ORDER BY created_at DESC;
+  ```
+- **`503` answers.** `provider_unavailable` means that Stripe did not answer. `database_busy` means a lock timeout or no retries left. In both cases the client repeats the request with the same `Idempotency-Key`.

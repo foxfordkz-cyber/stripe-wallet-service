@@ -129,6 +129,20 @@ async def test_cancel_unbound_topup_closes_it_locally(stack: Stack, customer: Cu
     assert (repeat.status_code, repeat.json()["status"], repeat.json()["client_secret"]) == (200, "failed", None)
 
 
+async def test_client_retry_after_a_lost_create_response_gets_the_same_intent(stack: Stack, customer: Customer) -> None:
+    """Stripe created the PaymentIntent, the response and the webhook are both lost: the client's own
+    retry binds that intent through the same Stripe key instead of creating a second one."""
+    stack.stripe.webhook_mode = "suppress"
+    stack.stripe.fail_next_create = "lose_response"
+    key = str(uuid.uuid4())
+    assert (await customer.create_topup(2_000, key)).status_code == 503
+    retry = await customer.create_topup(2_000, key)
+    assert retry.status_code == 200
+    (intent,) = intents_for_topup(stack.stripe, retry.json()["id"])
+    assert retry.json()["client_secret"] == intent["client_secret"]
+    assert (await topup_row(stack.engine, retry.json()["id"]))["stripe_payment_intent_id"] == intent["id"]
+
+
 @pytest.mark.parametrize("winner", ["confirm", "cancel"])
 async def test_cancel_racing_a_confirmation(stack: Stack, customer: Customer, winner: str) -> None:
     """Another device confirms with an earlier secret while the customer cancels.
@@ -191,12 +205,20 @@ async def test_mismatched_create_intent_never_exposes_client_secret(
         return replace(intent, **override)
 
     monkeypatch.setattr(stack.services.topups.gateway, "create_intent", mismatched_create)
-    r = await customer.create_topup(2_500)
+    key = str(uuid.uuid4())
+    r = await customer.create_topup(2_500, key)
     assert r.status_code == 201
     body = r.json()
-    assert body["status"] == "pending"
     assert body["client_secret"] is None
     assert (await topup_row(stack.engine, body["id"]))["stripe_payment_intent_id"] is None
+    # Nobody holds the secret, so nobody can pay: a final answer, not `pending` until the 24 h window ends.
+    assert (body["status"], body["failure_code"]) == ("failed", "provider_mismatch")
+
+    monkeypatch.undo()
+    repeat = await customer.create_topup(2_500, key)
+    assert (repeat.status_code, repeat.json()["status"], repeat.json()["client_secret"]) == (200, "failed", None)
+    fresh = await customer.create_topup(2_500)  # a new key starts a top-up that can be paid
+    assert fresh.json()["status"] == "pending" and fresh.json()["client_secret"]
 
 
 async def test_mismatched_retrieve_intent_on_repeat_never_exposes_client_secret(

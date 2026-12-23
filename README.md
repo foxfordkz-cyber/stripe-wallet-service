@@ -36,24 +36,27 @@ So the second payment really waited for the first one inside PostgreSQL, then sa
 ## How the money moves
 
 ```mermaid
-flowchart LR
-    app["Customer app"]
-    stripe["Stripe"]
-    subgraph service["Wallet service and PostgreSQL"]
-        topup["Top-up<br/>pending, succeeded, failed"]
-        order["Order<br/>created, paid, cancelled, fulfilled"]
-        ledger[("Ledger entries<br/>and wallet balance")]
-    end
-    app -- "1. POST /v1/topups" --> topup
-    topup -- "2. create PaymentIntent" --> stripe
-    app -- "3. pay by card with client_secret" --> stripe
-    stripe -- "4. signed webhook, or reconcile asks Stripe" --> topup
-    topup -- "5. topup +10000" --> ledger
-    app -- "6. pay or cancel" --> order
-    order -- "7. debit -8000 or refund +8000" --> ledger
+sequenceDiagram
+    autonumber
+    participant A as Customer app
+    participant W as Wallet service
+    participant D as PostgreSQL
+    participant S as Stripe
+    A->>W: top up 10000
+    W->>D: top-up is pending
+    W->>S: create PaymentIntent
+    W->>D: save its ID
+    W-->>A: client_secret
+    A->>S: pay by card
+    S->>W: signed webhook, or reconcile asks Stripe
+    W->>D: topup +10000, top-up succeeded
+    A->>W: pay an order of 8000
+    W->>D: debit -8000, order paid
+    A->>W: cancel the order
+    W->>D: refund +8000, order cancelled
 ```
 
-- Steps 5 and 7 are one transaction each: the ledger entry, the balance and the new status are committed together or not at all.
+- Steps 8, 10 and 12 are one transaction each: the ledger entry, the balance and the new status are committed together or not at all.
 - Each of these transactions first locks the wallet row with `SELECT ... FOR UPDATE`. Operations on one wallet go one after another, different wallets do not wait for each other.
 - Stripe is never called inside a transaction, so a slow answer from Stripe does not hold a lock.
 - `pay` and `cancel` store their result under the client's `Idempotency-Key`. A repeat returns the stored result and moves no money.

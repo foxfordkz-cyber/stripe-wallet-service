@@ -45,6 +45,16 @@ async def test_ledger_rejects_update_and_delete(stack: Stack, customer: Customer
     assert [e["delta_cents"] for e in await customer.entries()] == [1_000]
 
 
+async def test_ledger_rejects_truncate(stack: Stack, customer: Customer) -> None:
+    await customer.fund(1_000)
+    with pytest.raises(DBAPIError) as info:
+        async with stack.engine.begin() as conn:
+            await conn.execute(text("TRUNCATE ledger_entries CASCADE"))
+    assert sqlstate(info.value) == "23001"
+    assert "append-only" in str(info.value)
+    assert [e["delta_cents"] for e in await customer.entries()] == [1_000]
+
+
 async def test_database_refuses_double_credit_and_negative_balance(stack: Stack, customer: Customer) -> None:
     topup = await customer.fund(1_000)
     with pytest.raises(DBAPIError) as dup:

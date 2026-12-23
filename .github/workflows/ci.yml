@@ -2,12 +2,15 @@ name: CI
 
 on:
   pull_request:
+  push:
+    branches: [main]
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number }}
+  # A new push cancels the old run of its pull request; every commit on main keeps its own run.
+  group: ci-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
 
 jobs:
@@ -40,3 +43,19 @@ jobs:
       - name: Full test suite
         timeout-minutes: 8
         run: scripts/demo.sh --full
+
+  # The same suite when the server default is a stricter level than PostgreSQL's own default.
+  isolation-levels:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        level: ["repeatable read", "serializable"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Full test suite at ${{ matrix.level }}
+        timeout-minutes: 8
+        run: scripts/demo.sh --isolation "${{ matrix.level }}"

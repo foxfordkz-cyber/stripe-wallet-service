@@ -3,6 +3,7 @@
 #
 #   scripts/demo.sh            # $100 balance vs two $80 orders (deterministic + free race), with invariants
 #   scripts/demo.sh --full     # the whole test suite
+#   scripts/demo.sh --isolation "repeatable read"   # the whole suite at another isolation level
 #   scripts/demo.sh -- ARGS    # any pytest arguments
 #
 # Needs only Docker with Compose v2. Uses a unique Compose project: no published ports, no named
@@ -13,11 +14,13 @@ set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
+isolation="read committed"
 case "${1:-}" in
   "") pytest_args=(tests/test_orders_race.py -k two_80 -v -s) ;;
   --full) pytest_args=(-q) ;;
+  --isolation) isolation="${2:?an isolation level is required}"; pytest_args=(-q) ;;
   --) shift; pytest_args=("$@") ;;
-  *) echo "usage: $0 [--full | -- PYTEST_ARGS...]" >&2; exit 2 ;;
+  *) echo "usage: $0 [--full | --isolation LEVEL | -- PYTEST_ARGS...]" >&2; exit 2 ;;
 esac
 
 if ! docker compose version >/dev/null 2>&1; then
@@ -49,7 +52,7 @@ echo "== building test image (project $project)" >&2
 
 echo "== starting PostgreSQL 17 and waiting until it is ready" >&2
 set +e
-"${compose[@]}" run --rm tests "${pytest_args[@]}"
+"${compose[@]}" run --rm --env TEST_ISOLATION="$isolation" tests "${pytest_args[@]}"
 rc=$?
 set -e
 

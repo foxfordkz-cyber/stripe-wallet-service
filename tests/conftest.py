@@ -9,6 +9,9 @@
   /webhooks/stripe route and signature check.
 - After every test: drain pending webhooks, check all invariants in one snapshot, and fail if
   any transaction had to be re-run because of a deadlock, serialization failure or lock timeout.
+- TEST_ISOLATION sets the default isolation level of the test database. The app never sets a level
+  for its writes, so they run at this one. Above READ COMMITTED a serialization failure is how
+  PostgreSQL reports a lost race, so there (and only there) its re-runs are expected.
 """
 
 import asyncio
@@ -24,14 +27,14 @@ from pathlib import Path
 import asyncpg
 import httpx
 import pytest
-from sqlalchemy import insert
+from sqlalchemy import insert, text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.pool import NullPool
 
 from app.api.deps import Services
 from app.auth import issue_token
 from app.config import Settings
-from app.db import BUSY, Database
+from app.db import BUSY, SERIALIZATION_FAILURE, Database
 from app.main import create_app
 from app.models import Wallet
 from app.services.locking import set_after_wallet_lock_hook
@@ -47,6 +50,9 @@ TEST_DATABASE_URL = os.environ.get(
 )
 WEBHOOK_SECRET = "whsec_test_only"
 SERVICE_TOKEN = "test-service-token"
+READ_COMMITTED = "read committed"
+ISOLATION_LEVELS = (READ_COMMITTED, "repeatable read", "serializable")
+ISOLATION = os.environ.get("TEST_ISOLATION", READ_COMMITTED).strip().lower()
 
 
 def _run_in_thread(coro_factory: Callable[[], Awaitable[None]]) -> None:
@@ -67,6 +73,8 @@ def _run_in_thread(coro_factory: Callable[[], Awaitable[None]]) -> None:
 
 @pytest.fixture(scope="session")
 def database_url() -> str:
+    if ISOLATION not in ISOLATION_LEVELS:
+        pytest.exit(f"TEST_ISOLATION must be one of {ISOLATION_LEVELS}", returncode=pytest.ExitCode.USAGE_ERROR)
     # Before any connection: the next step drops this database.
     try:
         url = check_disposable(
@@ -85,6 +93,7 @@ def database_url() -> str:
         try:
             await conn.execute(f'DROP DATABASE IF EXISTS "{url.database}" WITH (FORCE)')
             await conn.execute(f'CREATE DATABASE "{url.database}"')
+            await conn.execute(f"ALTER DATABASE \"{url.database}\" SET default_transaction_isolation TO '{ISOLATION}'")
         finally:
             await conn.close()
 
@@ -145,6 +154,8 @@ async def stack(settings: Settings, database_url: str) -> AsyncIterator[Stack]:
                 return response.status_code
 
             stripe.deliver = deliver
+            async with app.state.db.sessionmaker() as session:  # the app's own connection, not the test's
+                assert await session.scalar(text("SHOW transaction_isolation")) == ISOLATION
             yield Stack(settings, http, stripe, app.state.db, engine, app.state.services)
             await stripe.drain()
     await engine.dispose()
@@ -162,7 +173,8 @@ async def isolation(stack: Stack) -> AsyncIterator[None]:
     stack.stripe.webhook_mode = "deliver"
     await stack.stripe.drain()
     await assert_invariants(stack.engine)
-    lock_problems = [code for code in stack.db.retry_log if code in BUSY]
+    expected = set() if ISOLATION == READ_COMMITTED else {SERIALIZATION_FAILURE}
+    lock_problems = [code for code in stack.db.retry_log if code in BUSY - expected]
     assert not lock_problems, f"deadlock / serialization / lock-timeout re-runs: {lock_problems}"
 
 

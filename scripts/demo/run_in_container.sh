@@ -25,5 +25,6 @@ alembic upgrade head
 alembic current
 alembic check  # models and migrations agree
 
+echo "== isolation level of the test database: ${TEST_ISOLATION:-read committed}"
 echo "== pytest $*"
 exec python -m pytest -p no:cacheprovider "$@"

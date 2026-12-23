@@ -91,7 +91,11 @@ class TopupService:
         if topup.status != "pending":
             return created, topup, None
         topup, intent = await self._sync(topup)
-        secret = intent.client_secret if intent and topup.status == "pending" and intent.confirmable else None
+        secret = (
+            intent.client_secret
+            if intent and topup.status == "pending" and topup.stripe_payment_intent_id == intent.id and intent.confirmable
+            else None
+        )
         return created, topup, secret
 
     async def cancel(self, owner_id: str, topup_id: uuid.UUID) -> Topup:
@@ -190,7 +194,9 @@ class TopupService:
                     topup.id, topup.stripe_payment_intent_id, exc.code,
                 )
                 return topup, None
-        topup, _ = await self.apply_intent(topup.wallet_id, topup.id, intent)
+        topup, outcome = await self.apply_intent(topup.wallet_id, topup.id, intent)
+        if outcome == "mismatch" or topup.stripe_payment_intent_id != intent.id:
+            return topup, None
         return topup, intent
 
     async def _fail_if_unbound(self, topup: Topup, failure_code: str) -> Topup:

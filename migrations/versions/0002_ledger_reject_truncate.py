@@ -1,5 +1,8 @@
 """Reject TRUNCATE on ledger_entries via the append-only trigger.
 
+The row trigger from 0001 does not fire on TRUNCATE. Both triggers stop a wrong query, not the
+table owner (DROP TRIGGER, DISABLE TRIGGER) or a superuser (session_replication_role).
+
 Revision ID: 0002
 Revises: 0001
 Create Date: 2026-12-23

@@ -1,9 +1,12 @@
 """Top-up lifecycle through the API (docs/architecture.md, section 4)."""
 
 import uuid
+from dataclasses import replace
+from typing import Any
 
 import pytest
 
+from app.payments.gateway import IntentSnapshot
 from tests.conftest import MakeCustomer, Stack
 from tests.support.customer import Customer
 from tests.support.events import intents_for_topup, topup_row
@@ -165,3 +168,52 @@ async def test_auth_is_required(stack: Stack) -> None:
     assert (await stack.http.get("/v1/wallet")).status_code == 401
     assert (await stack.http.get("/v1/wallet", headers={"Authorization": "Bearer not-a-jwt"})).status_code == 401
     assert (await stack.http.post("/internal/topups/00000000-0000-0000-0000-000000000000/reconcile")).status_code == 401
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"livemode": True},
+        {"amount": 9_999},
+        {"currency": "eur"},
+        {"metadata": {"topup_id": str(uuid.uuid4())}},
+    ],
+)
+async def test_mismatched_create_intent_never_exposes_client_secret(
+    stack: Stack, customer: Customer, monkeypatch: pytest.MonkeyPatch, override: dict[str, Any]
+) -> None:
+    """POST /v1/topups must never return client_secret for an unbound or mismatched PaymentIntent."""
+    stack.stripe.webhook_mode = "suppress"
+    real_create = stack.services.topups.gateway.create_intent
+
+    async def mismatched_create(*, topup_id: uuid.UUID, amount_cents: int, idempotency_key: str) -> IntentSnapshot:
+        intent = await real_create(topup_id=topup_id, amount_cents=amount_cents, idempotency_key=idempotency_key)
+        return replace(intent, **override)
+
+    monkeypatch.setattr(stack.services.topups.gateway, "create_intent", mismatched_create)
+    r = await customer.create_topup(2_500)
+    assert r.status_code == 201
+    body = r.json()
+    assert body["status"] == "pending"
+    assert body["client_secret"] is None
+    assert (await topup_row(stack.engine, body["id"]))["stripe_payment_intent_id"] is None
+
+
+async def test_mismatched_retrieve_intent_on_repeat_never_exposes_client_secret(
+    stack: Stack, customer: Customer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Repeating POST /v1/topups must not return client_secret if retrieve_intent mismatches."""
+    key = str(uuid.uuid4())
+    created = await customer.create_topup(2_500, key)
+    assert created.status_code == 201 and created.json()["client_secret"]
+
+    real_retrieve = stack.services.topups.gateway.retrieve_intent
+
+    async def mismatched_retrieve(intent_id: str) -> IntentSnapshot:
+        return replace(await real_retrieve(intent_id), amount=9_999)
+
+    monkeypatch.setattr(stack.services.topups.gateway, "retrieve_intent", mismatched_retrieve)
+    again = await customer.create_topup(2_500, key)
+    assert again.status_code == 200
+    assert again.json()["status"] == "pending"
+    assert again.json()["client_secret"] is None

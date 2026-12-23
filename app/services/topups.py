@@ -283,6 +283,8 @@ class TopupService:
             return f"top-up is bound to {topup.stripe_payment_intent_id}"
         if intent.currency != "usd" or intent.amount != topup.amount_cents:
             return f"intent is {intent.amount} {intent.currency}, top-up is {topup.amount_cents} usd"
+        if intent.status == "succeeded" and intent.amount_received != topup.amount_cents:
+            return f"amount_received={intent.amount_received}"
         return None
 
     async def _transition(
@@ -303,8 +305,6 @@ class TopupService:
         topup.stripe_payment_intent_id = intent.id
 
         if intent.status == "succeeded":
-            if intent.amount_received != topup.amount_cents:
-                return "mismatch", f"amount_received={intent.amount_received}"
             await append_entry(session, wallet, kind="topup", delta_cents=topup.amount_cents, topup_id=topup.id)
             topup.status = "succeeded"
             topup.failure_code = None

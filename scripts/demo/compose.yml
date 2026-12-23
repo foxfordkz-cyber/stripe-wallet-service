@@ -1,0 +1,39 @@
+# Throwaway stack for scripts/demo.sh and CI. Always run with a unique project name (-p):
+# no published ports, no named volumes (PGDATA on tmpfs), an internal network without
+# internet access, and no ${VAR} interpolation, so nothing is read from the host environment.
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: wallet
+      POSTGRES_PASSWORD: wallet
+      POSTGRES_DB: wallet
+    tmpfs:
+      - /var/lib/postgresql/data
+    networks: [isolated]
+    healthcheck:
+      # TCP, not the Unix socket: the image's init-time server listens on the socket only.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "wallet", "-d", "wallet"]
+      interval: 1s
+      timeout: 3s
+      retries: 60
+
+  tests:
+    build:
+      context: ../..
+      dockerfile: scripts/demo/demo.Dockerfile
+    environment:
+      # Throwaway database for the explicit `alembic upgrade head` step.
+      DATABASE_URL: postgresql+asyncpg://wallet:wallet@db:5432/wallet
+      # Dropped, recreated and migrated by tests/conftest.py.
+      TEST_DATABASE_URL: postgresql+asyncpg://wallet:wallet@db:5432/wallet_test
+      # The test-database guard accepts only local hosts unless the host is named here.
+      TEST_DATABASE_ALLOW_HOST: db
+    networks: [isolated]
+    depends_on:
+      db:
+        condition: service_healthy
+
+networks:
+  isolated:
+    internal: true

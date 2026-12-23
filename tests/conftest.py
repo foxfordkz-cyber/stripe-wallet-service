@@ -1,7 +1,8 @@
 """Test stand (docs/architecture.md, section 5).
 
 - Real PostgreSQL: a dedicated database (TEST_DATABASE_URL, default wallet_test on the compose
-  Postgres at localhost:5432), dropped, recreated and migrated with Alembic once per run.
+  Postgres at localhost:5432), dropped, recreated and migrated with Alembic once per run, after
+  tests/support/safety.py has confirmed it is disposable.
 - The app runs in-process over ASGI, so tests can pause a transaction right after it locks a
   wallet. Every request still gets its own AsyncSession and pooled connection.
 - The Stripe mock runs in-process too; its signed webhooks go through the real
@@ -24,7 +25,6 @@ import asyncpg
 import httpx
 import pytest
 from sqlalchemy import insert
-from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -39,6 +39,7 @@ from stripe_mock.core import MockStripe
 from stripe_mock.gateway import MockGateway
 from tests.support.customer import Customer
 from tests.support.invariants import assert_invariants
+from tests.support.safety import UnsafeTestDatabase, check_disposable
 
 ROOT = Path(__file__).resolve().parents[1]
 TEST_DATABASE_URL = os.environ.get(
@@ -66,11 +67,20 @@ def _run_in_thread(coro_factory: Callable[[], Awaitable[None]]) -> None:
 
 @pytest.fixture(scope="session")
 def database_url() -> str:
-    url = make_url(TEST_DATABASE_URL)
+    # Before any connection: the next step drops this database.
+    try:
+        url = check_disposable(
+            TEST_DATABASE_URL,
+            app_url=os.environ.get("DATABASE_URL"),
+            allow_host=os.environ.get("TEST_DATABASE_ALLOW_HOST"),
+        )
+    except UnsafeTestDatabase as exc:
+        pytest.exit(f"unsafe TEST_DATABASE_URL, nothing was touched: {exc}", returncode=pytest.ExitCode.USAGE_ERROR)
 
     async def recreate() -> None:
         conn = await asyncpg.connect(
-            user=url.username, password=url.password, host=url.host, port=url.port or 5432, database="postgres"
+            user=url.username, password=url.password, host=url.host, port=url.port or 5432, database="postgres",
+            timeout=10,
         )
         try:
             await conn.execute(f'DROP DATABASE IF EXISTS "{url.database}" WITH (FORCE)')

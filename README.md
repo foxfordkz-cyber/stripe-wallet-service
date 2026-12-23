@@ -1,5 +1,32 @@
 # Stripe Wallet Service
 
+> **For reviewers: transaction guarantees in one command** (needs only Docker with Compose v2 and bash; ~1 min with a warm Docker cache, a few minutes on first pull)
+>
+> ```bash
+> git clone https://github.com/foxfordkz-cyber/stripe-wallet-service && cd stripe-wallet-service
+> scripts/demo.sh
+> ```
+>
+> [`scripts/demo.sh`](scripts/demo.sh) starts a throwaway stack ([`scripts/demo/compose.yml`](scripts/demo/compose.yml)): PostgreSQL 17 and a Python 3.12 test image, under a unique Compose project with no published ports, data on tmpfs, an internal network without internet access, the in-process Stripe mock and no real keys. The host's `DATABASE_URL` / `TEST_DATABASE_URL` and `.env` are not read. It waits for a `pg_isready` healthcheck, runs `alembic upgrade head` + `alembic check`, runs the $100-vs-two-$80-orders tests, removes everything it created, and exits with pytest's code (non-zero on any failure, including a database that never becomes ready).
+>
+> Expected (backend PIDs vary):
+>
+> ```text
+> test_two_80_orders_against_100_deterministic[A]
+>   pg_blocking_pids: backend(s) [127] wait for the wallet row lock held by backend 126 (pay)
+>   A paid 8000, the other got 409 insufficient_funds; balance 2000, one debit; invariants checked next
+> PASSED
+> ...[B] ... PASSED
+> test_two_80_orders_against_100_free_race PASSED
+> 3 passed
+> ```
+>
+> - **Proof of waiting:** the first payment is paused right after `SELECT … FOR UPDATE` on the wallet ([`Gate`](tests/support/sync.py)); the test does not release it until `pg_blocking_pids` shows the second payment's backend blocked by the first one ([`wait_blocked_by`](tests/support/sync.py)). Without the lock the test fails with `expected 1 backend(s) blocked by pid …, got []`.
+> - **Expected result:** balance $100 − $80 = **$20 (2000 cents)**, one order `paid`, the other `409 insufficient_funds` and still `created`, exactly one `debit −8000` in the ledger; in both orders (`[A]`, `[B]`) and in 15 free races.
+> - **After every test** the whole database is checked in one snapshot ([`tests/support/invariants.py`](tests/support/invariants.py)): balance = sum of ledger entries and ≥ 0, gap-free sequence, entries match order/top-up states; any deadlock, serialization-failure or lock-timeout re-run fails the test ([`tests/conftest.py`](tests/conftest.py)).
+> - **Code:** wallet lock [`app/services/locking.py`](app/services/locking.py), payment [`app/services/orders.py`](app/services/orders.py) (`_command`, `_pay`), test [`tests/test_orders_race.py`](tests/test_orders_race.py), guard that refuses to drop anything but a disposable `*_test` database [`tests/support/safety.py`](tests/support/safety.py).
+> - `scripts/demo.sh --full` runs all 122 tests the same way. CI runs both on every pull request ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
+
 Цифровой кошелёк в USD: пополнение картой через Stripe PaymentIntents, оплата заказов из баланса, полный возврат при отмене. FastAPI + SQLAlchemy 2 (async) + PostgreSQL 17.
 
 **Главная гарантия.** Изменение баланса, статус заказа или пополнения и запись в журнале фиксируются одной транзакцией PostgreSQL. Операции одного кошелька идут по очереди под блокировкой его строки, операции разных кошельков — параллельно. При балансе $100 и двух одновременных заказах по $80 проходит ровно одна оплата, вторая получает `409 insufficient_funds`, в журнале одно списание.
@@ -126,7 +153,7 @@ curl -s -X POST http://127.0.0.1:8000/v1/topups \
 
 ```powershell
 docker compose up -d db                      # нужен только PostgreSQL
-.venv\Scripts\python -m pytest               # ~25 с, 110 тестов
+.venv\Scripts\python -m pytest               # ~15–25 с, 122 теста
 .venv\Scripts\python -m ruff check .
 ```
 
@@ -138,7 +165,8 @@ docker compose up -d db
 .venv/bin/ruff check .
 ```
 
-- Тесты **сами создают** отдельную БД `wallet_test` (`DROP ... WITH (FORCE)` + `CREATE`) и накатывают на неё миграции Alembic. Основная БД `wallet` не затрагивается. Другой адрес — переменная `TEST_DATABASE_URL`.
+- Тесты **сами создают** отдельную БД `wallet_test` (`DROP ... WITH (FORCE)` + `CREATE`) и накатывают на неё миграции Alembic. Основная БД `wallet` не затрагивается. Другой адрес — переменная `TEST_DATABASE_URL`. До любого подключения [tests/support/safety.py](tests/support/safety.py) проверяет, что база одноразовая: PostgreSQL, имя оканчивается на `_test`, хост локальный (`127.0.0.1`, `localhost`, `::1`, сокет) или ровно тот, что указан в `TEST_DATABASE_ALLOW_HOST`, и это не та же база, что в `DATABASE_URL`. Иначе pytest останавливается с кодом 4, ничего не тронув.
+- Без Docker Compose на хосте и без своей БД: `scripts/demo.sh --full` прогоняет весь набор во временном окружении (см. блок в начале README).
 - Используйте `127.0.0.1`, а не `localhost`: на Windows `localhost` сначала пробует `::1`, Docker слушает только IPv4, и каждое новое соединение ждёт ~2 с.
 - Приложение работает в том же процессе (ASGI), а у каждого запроса своя `AsyncSession` и своё соединение из пула — гонки идут на настоящих блокировках PostgreSQL. Мок Stripe тоже в процессе; его подписанные вебхуки проходят через реальный маршрут `/webhooks/stripe` и проверку подписи.
 
@@ -160,6 +188,7 @@ docker compose up -d db
 | [test_reconcile.py](tests/test_reconcile.py) | Потерянный вебхук, `processing` без вебхуков, потерянный ответ создания (повтор с тем же ключом Stripe), окно 24 ч (`provider_unbound` без повторного создания), пакетная сверка как в CLI |
 | [test_ledger_immutability.py](tests/test_ledger_immutability.py) | Триггер отклоняет `UPDATE`/`DELETE` журнала; БД отклоняет второе зачисление и отрицательный баланс; падение процесса после вставки проводки до коммита (в оплате и во вебхуке) не оставляет следов, повтор с тем же ключом или событием применяет эффект один раз |
 | [test_security.py](tests/test_security.py) | Изоляция кошельков (чужие заказы и пополнения → `404`, чужой курсор пуст), подписи по сырым байтам, точный служебный токен для `/internal/*`, отсутствие `/control/*` в API, отказ стартовать с пустыми или dev-секретами при реальном Stripe, секреты не попадают в логи и тела ошибок, `no-store`, битые курсоры → `422`, граничные суммы |
+| [test_db_safety.py](tests/test_db_safety.py) | Предохранитель тестовой БД: принимает только одноразовую `*_test` на локальном или явно разрешённом хосте; отказывает для `wallet`, `postgres`, имён с кавычками, удалённых хостов, не-PostgreSQL и совпадения с `DATABASE_URL` |
 
 ## 5. Показательная проверка: $100 и два заказа по $80
 
@@ -195,7 +224,7 @@ FAILED tests/test_orders_race.py::test_two_80_orders_against_100_deterministic[B
 
 Свободная гонка при этой мутации остаётся зелёной — и это тоже показательно: двойное списание всё равно не проходит, потому что срабатывает второй рубеж защиты. Обе транзакции пытаются вставить проводку с одним и тем же `(wallet_id, seq = last_seq + 1)`, вторая получает конфликт первичного ключа, транзакция целиком перезапускается, перечитывает баланс и отказывает. Поэтому порядок блокировок доказывается именно детерминированным тестом через `pg_blocking_pids`, а уникальные индексы журнала и `CHECK (balance_cents >= 0)` — страховка на случай ошибки в коде.
 
-Стабильность: весь набор прогнан 2 раза подряд (109/109), файлы с гонками, идемпотентностью и вебхуками — ещё 5 раз подряд (40/40 каждый раз).
+Стабильность. Прежняя строка «109/109, 40/40» расходилась с разделом 4 («110 тестов»): коммит `c5b6616` добавил 38 тестов безопасности к 71 (= 109) и ещё один тест вебхуков (`test_event_without_type_is_unhandled_not_a_crash`), так что в `main` (`9a8dbb4`) pytest собирает 110 тестов, а в трёх файлах с гонками, идемпотентностью и вебхуками — 41; по-видимому, числа в README записаны по прогону до его добавления. Сейчас тестов 122 (+12 проверок предохранителя тестовой БД). Перепроверено во временном окружении (PostgreSQL 17.12, Python 3.12): весь набор `scripts/demo.sh --full` — несколько раз подряд, 122/122; три файла с гонками, идемпотентностью и вебхуками — 5 раз подряд, 41/41.
 
 ## 6. Ключевые решения
 
@@ -262,6 +291,7 @@ docs/architecture.md   # проектирование
 | `SERVICE_TOKEN` | токен для `/internal/*` | `dev-only-service-token` |
 | `DB_LOCK_TIMEOUT_MS`, `DB_STATEMENT_TIMEOUT_MS`, `DB_POOL_SIZE`, `TX_RETRY_ATTEMPTS` | ограничения очереди при всплесках | 5000, 15000, 10, 3 |
 | `TEST_DATABASE_URL` | БД для тестов (пересоздаётся) | `…@127.0.0.1:5432/wallet_test` |
+| `TEST_DATABASE_ALLOW_HOST` | нелокальный хост, на котором тестам разрешено пересоздавать `*_test` (временный стек ставит `db`) | не задан |
 
 ## 9. Эксплуатация
 

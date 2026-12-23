@@ -7,6 +7,7 @@ import pytest
 from sqlalchemy import text
 
 from app.cli import duration
+from app.payments.gateway import IntentSnapshot, ProviderUnavailable
 from tests.conftest import MakeCustomer, Stack
 from tests.support.customer import Customer
 from tests.support.events import event_rows, find_event, intents_for_topup, post_event, topup_row
@@ -93,6 +94,46 @@ async def test_reconcile_pending_batch_like_the_cli(stack: Stack, make_customer:
     assert mine == {paid["id"]: "succeeded", declined["id"]: "pending", untouched["id"]: "pending"}
     assert (await customer.topup(declined["id"]))["failure_code"] == "generic_decline"
     assert await customer.balance() == 1_000
+
+
+async def age(stack: Stack, topup_ids: list[str], interval: str) -> None:
+    async with stack.engine.begin() as conn:
+        await conn.execute(
+            text("UPDATE topups SET created_at = now() - CAST(:age AS text)::interval WHERE id = ANY(:ids)"),
+            {"age": interval, "ids": [uuid.UUID(t) for t in topup_ids]},
+        )
+
+
+async def test_abandoned_topups_do_not_hide_a_lost_webhook(stack: Stack, customer: Customer) -> None:
+    """A top-up whose customer left stays `pending` forever. A sweep that reads only the oldest page
+    would check the same abandoned rows on every run and never reach a newer, paid one."""
+    stack.stripe.webhook_mode = "suppress"
+    abandoned = [(await customer.create_topup(1_000 + i)).json()["id"] for i in range(3)]
+    paid = (await customer.create_topup(5_000)).json()
+    await customer.confirm(paid, "succeed")
+    await age(stack, abandoned, "3 hours")  # one created_at for all: pages must split ties by id
+    await age(stack, [paid["id"]], "2 hours")
+
+    results = await stack.services.topups.reconcile_pending(duration("1h"), batch=2)
+    assert dict(results).get(uuid.UUID(paid["id"])) == "succeeded"
+    assert await customer.balance() == 5_000
+    assert len(results) == len(dict(results))  # nobody is checked twice
+    assert {str(k) for k in dict(results)} >= set(abandoned)
+
+
+async def test_reconcile_sweep_stops_while_stripe_is_down(
+    stack: Stack, customer: Customer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each call may wait for a timeout: after a whole page without an answer the run gives up."""
+    stack.stripe.webhook_mode = "suppress"
+    await age(stack, [(await customer.create_topup(1_000)).json()["id"] for _ in range(3)], "400 days")
+
+    async def down(intent_id: str) -> IntentSnapshot:
+        raise ProviderUnavailable("injected outage")
+
+    monkeypatch.setattr(stack.services.topups.gateway, "retrieve_intent", down)
+    results = await stack.services.topups.reconcile_pending(duration("300d"), batch=2)
+    assert [status for _, status in results] == ["provider_unavailable"] * 2
 
 
 async def test_reconcile_unknown_topup_is_404(stack: Stack) -> None:

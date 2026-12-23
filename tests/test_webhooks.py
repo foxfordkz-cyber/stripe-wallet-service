@@ -4,6 +4,7 @@ import time
 import uuid
 
 import pytest
+from sqlalchemy import text
 
 from tests.conftest import Stack
 from tests.support.customer import Customer
@@ -153,3 +154,76 @@ async def test_event_without_type_is_unhandled_not_a_crash(stack: Stack) -> None
     assert await stack.services.topups.handle_event({"id": "evt_no_type", "data": {}}) == "unhandled"
     r = await post_event(stack.http, {"id": "evt_no_type", "data": {}})  # signed, but not an event
     assert (r.status_code, r.json()["error"]["code"]) == (400, "invalid_signature")
+
+
+async def test_mismatching_amount_received_on_unbound_topup_does_not_bind_intent(
+    stack: Stack, customer: Customer
+) -> None:
+    """A mismatching payment_intent.succeeded arriving before the top-up is bound must not
+    persist stripe_payment_intent_id and block the legitimate PaymentIntent."""
+    stack.stripe.webhook_mode = "suppress"
+    stack.stripe.fail_next_create = "lose_response"
+    key = str(uuid.uuid4())
+    assert (await customer.create_topup(5_000, key)).status_code == 503
+    topup_id = (await customer.http.get("/v1/topups", headers=customer.auth)).json()["items"][0]["id"]
+    assert (await topup_row(stack.engine, topup_id))["stripe_payment_intent_id"] is None
+
+    bogus_intent = {
+        "id": f"pi_short_{uuid.uuid4().hex[:10]}",
+        "object": "payment_intent",
+        "amount": 5_000,
+        "amount_received": 1,
+        "currency": "usd",
+        "status": "succeeded",
+        "livemode": False,
+        "metadata": {"topup_id": topup_id},
+    }
+    r = await post_event(stack.http, make_event("payment_intent.succeeded", bogus_intent))
+    assert r.status_code == 204
+    assert [row[2] for row in await event_rows(stack.engine, bogus_intent["id"])] == ["mismatch"]
+    assert (await topup_row(stack.engine, topup_id))["stripe_payment_intent_id"] is None
+    assert (await customer.topup(topup_id))["status"] == "pending"
+    assert await customer.balance() == 0
+
+    # Retrying with the original key must still bind and credit the real PaymentIntent.
+    stack.stripe.webhook_mode = "deliver"
+    resumed = await customer.create_topup(5_000, key)
+    assert resumed.status_code == 200 and resumed.json()["client_secret"]
+    await customer.confirm(resumed.json(), "succeed")
+    await stack.stripe.drain()
+    assert (await customer.topup(topup_id))["status"] == "succeeded"
+    assert await customer.balance() == 5_000
+
+
+@pytest.mark.parametrize("closing", ["cancel", "key_window"])
+@pytest.mark.parametrize("paid", [{"amount_received": 1}, {"amount": 4_000, "amount_received": 4_000}])
+async def test_mispaid_unbound_topup_is_not_closed_as_failed(
+    stack: Stack, customer: Customer, paid: dict, closing: str
+) -> None:
+    """A signed success with the wrong amount is on record for an unbound top-up. "Unbound" no longer
+    means "unpaid": the customer must not be told `failed`, and the payment must stay findable."""
+    stack.stripe.webhook_mode = "suppress"
+    stack.stripe.fail_next_create = "lose_response"
+    assert (await customer.create_topup(5_000)).status_code == 503
+    topup_id = (await customer.http.get("/v1/topups", headers=customer.auth)).json()["items"][0]["id"]
+    (intent,) = intents_for_topup(stack.stripe, topup_id)
+    intent.update(status="succeeded", **paid)
+    assert (await post_event(stack.http, make_event("payment_intent.succeeded", intent))).status_code == 204
+
+    if closing == "cancel":
+        r = await customer.cancel_topup(topup_id)
+    else:
+        async with stack.engine.begin() as conn:
+            await conn.execute(
+                text("UPDATE topups SET created_at = now() - interval '25 hours' WHERE id = :id"), {"id": topup_id}
+            )
+        r = await stack.http.post(f"/internal/topups/{topup_id}/reconcile", headers=stack.service)
+    assert (r.status_code, r.json()["status"], r.json()["failure_code"]) == (200, "pending", None)
+    assert await customer.balance() == 0
+
+    # The query from README section 9: the operator gets from the top-up to the payment at Stripe.
+    async with stack.engine.connect() as conn:
+        found = (await conn.execute(
+            text("SELECT intent_id FROM stripe_events WHERE outcome = 'mismatch' AND topup_id = :id"), {"id": topup_id}
+        )).scalars().all()
+    assert found == [intent["id"]]

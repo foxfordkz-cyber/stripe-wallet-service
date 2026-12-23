@@ -45,6 +45,44 @@ async def test_ledger_rejects_update_and_delete(stack: Stack, customer: Customer
     assert [e["delta_cents"] for e in await customer.entries()] == [1_000]
 
 
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "TRUNCATE ledger_entries CASCADE",
+        "TRUNCATE ledger_entries, order_commands",
+        "TRUNCATE wallets CASCADE",  # reaches the journal through its foreign key
+    ],
+)
+async def test_ledger_rejects_truncate(stack: Stack, customer: Customer, statement: str) -> None:
+    await customer.fund(1_000)
+    with pytest.raises(DBAPIError) as info:
+        async with stack.engine.connect() as conn:  # never committed: without the trigger only this test fails
+            await conn.execute(text(statement))
+    assert sqlstate(info.value) == "23001"
+    assert "append-only" in str(info.value)
+    assert [e["delta_cents"] for e in await customer.entries()] == [1_000]
+
+
+@pytest.mark.parametrize(
+    "bypass",
+    [
+        "ALTER TABLE ledger_entries DISABLE TRIGGER ledger_entries_append_only",
+        "DROP TRIGGER ledger_entries_append_only ON ledger_entries",
+        "SET LOCAL session_replication_role = replica",  # needs a superuser, which the compose user is
+    ],
+)
+async def test_known_limit_table_owner_can_bypass_the_trigger(stack: Stack, customer: Customer, bypass: str) -> None:
+    """The triggers stop a wrong query, not the role that owns the table (README, section 7)."""
+    await customer.fund(1_000)
+    async with stack.engine.connect() as conn:  # never committed
+        await conn.execute(text(bypass))
+        changed = await conn.execute(
+            text("UPDATE ledger_entries SET delta_cents = 1 WHERE wallet_id = :w"), {"w": customer.wallet_id}
+        )
+        assert changed.rowcount == 1
+    assert [e["delta_cents"] for e in await customer.entries()] == [1_000]
+
+
 async def test_database_refuses_double_credit_and_negative_balance(stack: Stack, customer: Customer) -> None:
     topup = await customer.fund(1_000)
     with pytest.raises(DBAPIError) as dup:

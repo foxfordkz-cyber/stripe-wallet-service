@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings
@@ -99,7 +99,7 @@ class TopupService:
         if topup.status != "pending":
             return topup
         if topup.stripe_payment_intent_id is None:
-            # No secret was ever issued for an unbound top-up, so nobody can pay it: close it locally.
+            # No secret was ever issued for an unbound top-up, so the customer cannot pay it: close it locally.
             topup = await self._fail_if_unbound(topup, "canceled")
             if topup.status != "pending" or topup.stripe_payment_intent_id is None:
                 return topup
@@ -145,22 +145,32 @@ class TopupService:
         return topup
 
     async def reconcile_pending(self, older_than: timedelta, batch: int = 100) -> list[tuple[uuid.UUID, str]]:
-        cutoff = utcnow() - older_than
-        async with self.db.sessionmaker() as session:
-            stmt = (
-                select(Topup.id)
-                .where(Topup.status == "pending", Topup.created_at <= cutoff)
-                .order_by(Topup.created_at)
-                .limit(batch)
-            )
-            ids = list((await session.execute(stmt)).scalars())
+        """Check every pending top-up older than `older_than`, oldest first, in pages of `batch`.
+
+        All pages, not only the first: an abandoned top-up stays pending forever, so the oldest page
+        never empties and would hide newer top-ups whose success webhook was lost."""
+        stmt = (
+            select(Topup.created_at, Topup.id)
+            .where(Topup.status == "pending", Topup.created_at <= utcnow() - older_than)
+            .order_by(Topup.created_at, Topup.id)
+            .limit(batch)
+        )
         results: list[tuple[uuid.UUID, str]] = []
-        for topup_id in ids:
-            try:
-                results.append((topup_id, (await self.reconcile(topup_id)).status))
-            except ProviderUnavailableError:
-                results.append((topup_id, "provider_unavailable"))
-        return results
+        page_stmt = stmt
+        while True:
+            async with self.db.sessionmaker() as session:
+                page = (await session.execute(page_stmt)).all()
+            answered = False
+            for _, topup_id in page:
+                try:
+                    results.append((topup_id, (await self.reconcile(topup_id)).status))
+                    answered = True
+                except ProviderUnavailableError:
+                    results.append((topup_id, "provider_unavailable"))
+            # A page without a single answer means Stripe is down: leave the rest to the next run.
+            if len(page) < batch or not answered:
+                return results
+            page_stmt = stmt.where(tuple_(Topup.created_at, Topup.id) > tuple_(*page[-1]))
 
     async def _sync(self, topup: Topup) -> tuple[Topup, IntentSnapshot | None]:
         """Bring a pending top-up in line with Stripe: create (same key) or fetch its
@@ -190,17 +200,35 @@ class TopupService:
                     topup.id, topup.stripe_payment_intent_id, exc.code,
                 )
                 return topup, None
-        topup, _ = await self.apply_intent(topup.wallet_id, topup.id, intent)
+        topup, outcome = await self.apply_intent(topup.wallet_id, topup.id, intent)
+        if outcome == "mismatch":
+            # Not the payment we asked for: its secret must never reach the client. If the top-up is
+            # unbound, the customer has no way to pay it, so it ends here instead of staying `pending`
+            # until the key window closes. A bound one stays pending for manual review.
+            return await self._fail_if_unbound(topup, "provider_mismatch"), None
         return topup, intent
 
     async def _fail_if_unbound(self, topup: Topup, failure_code: str) -> Topup:
+        """Close a top-up that has no PaymentIntent. "Unbound" normally proves "unpaid", because the
+        secret is issued only after binding. A recorded success event (always a mismatch here: a
+        matching one would have bound the top-up) disproves it, so the top-up stays pending."""
+
         async def tx(session: AsyncSession) -> Topup:
             await lock_wallet(session, operation="topup_fail", wallet_id=topup.wallet_id)
             locked = await lock_topup(session, topup.wallet_id, topup.id)
-            if locked.status == "pending" and locked.stripe_payment_intent_id is None:
-                locked.status = "failed"
-                locked.failure_code = failure_code
-                _touch(locked)
+            if locked.status != "pending" or locked.stripe_payment_intent_id is not None:
+                return locked
+            stmt = select(StripeEvent.intent_id).where(
+                StripeEvent.topup_id == locked.id, StripeEvent.event_type == "payment_intent.succeeded"
+            )
+            paid_intent = (await session.execute(stmt.limit(1))).scalar_one_or_none()
+            if paid_intent is not None:
+                log.error("top-up needs manual review, not closed as %s: topup_id=%s was paid through intent_id=%s",
+                          failure_code, locked.id, paid_intent)
+                return locked
+            locked.status = "failed"
+            locked.failure_code = failure_code
+            _touch(locked)
             return locked
 
         return await self.db.run_transaction(tx)
@@ -283,6 +311,8 @@ class TopupService:
             return f"top-up is bound to {topup.stripe_payment_intent_id}"
         if intent.currency != "usd" or intent.amount != topup.amount_cents:
             return f"intent is {intent.amount} {intent.currency}, top-up is {topup.amount_cents} usd"
+        if intent.status == "succeeded" and intent.amount_received != topup.amount_cents:
+            return f"amount_received={intent.amount_received}"
         return None
 
     async def _transition(
@@ -303,8 +333,6 @@ class TopupService:
         topup.stripe_payment_intent_id = intent.id
 
         if intent.status == "succeeded":
-            if intent.amount_received != topup.amount_cents:
-                return "mismatch", f"amount_received={intent.amount_received}"
             await append_entry(session, wallet, kind="topup", delta_cents=topup.amount_cents, topup_id=topup.id)
             topup.status = "succeeded"
             topup.failure_code = None

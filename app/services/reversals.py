@@ -6,6 +6,8 @@ repeated, late and reordered events end in the same place. Must be called with t
 top-up locked.
 """
 
+import logging
+
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import REVERSAL_STATES, Topup, TopupReversal, Wallet
@@ -13,6 +15,8 @@ from app.payments.gateway import ReversalSnapshot
 from app.services.ledger import append_entry
 from app.services.locking import lock_reversals
 from app.services.pages import utcnow
+
+log = logging.getLogger("wallet.reversals")
 
 # `prevented` is left out on purpose: Stripe does not document where the money of such a dispute is.
 # It ends as a mismatch, like every status that Stripe may add later.
@@ -99,3 +103,6 @@ async def settle(session: AsyncSession, wallet: Wallet, topup: Topup, rows: list
             session, wallet, kind="reversal" if delta < 0 else "reversal_return", delta_cents=delta,
             topup_id=topup.id, reversal_id=reversal_id,
         )
+    if changes and wallet.debt_cents > 0:
+        log.warning("wallet in debt wallet_id=%s debt_cents=%s after refunds and disputes of topup_id=%s",
+                    wallet.id, wallet.debt_cents, topup.id)

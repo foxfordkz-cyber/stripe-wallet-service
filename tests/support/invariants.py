@@ -41,21 +41,6 @@ CHECKS: dict[str, str] = {
         WHERE (e.topup_id IS NOT NULL AND t.wallet_id <> e.wallet_id)
            OR (e.order_id IS NOT NULL AND o.wallet_id <> e.wallet_id)
     """,
-    # 4. refunds and disputes at Stripe: a credited top-up gives back what they ask, at most its amount
-    "reversed amount matches the refunds and disputes": """
-        SELECT t.id, t.status, t.amount_cents, t.reversed_cents, COALESCE(SUM(r.amount_cents), 0) AS asked,
-               COALESCE(SUM(r.taken_cents), 0) AS taken
-        FROM topups t LEFT JOIN topup_reversals r ON r.topup_id = t.id AND r.state IN ('pending', 'taken')
-        GROUP BY t.id
-        HAVING t.reversed_cents <> COALESCE(SUM(r.taken_cents), 0)
-            OR t.reversed_cents <> CASE WHEN t.status = 'succeeded'
-                                        THEN LEAST(t.amount_cents, COALESCE(SUM(r.amount_cents), 0)) ELSE 0 END
-    """,
-    "every reversal has taken what the ledger says": """
-        SELECT r.id, r.state, r.taken_cents, COALESCE(SUM(e.delta_cents), 0) AS moved
-        FROM topup_reversals r LEFT JOIN ledger_entries e ON e.reversal_id = r.id AND e.topup_id = r.topup_id
-        GROUP BY r.id HAVING r.taken_cents <> -COALESCE(SUM(e.delta_cents), 0)
-    """,
     # 3. order entries follow the transition table; amounts equal the frozen price
     "order entries match status": """
         WITH per_order AS (
@@ -86,6 +71,21 @@ CHECKS: dict[str, str] = {
                  e.order_id IS DISTINCT FROM c.order_id
               OR (c.action = 'pay' AND e.kind <> 'debit')
               OR (c.action = 'cancel' AND e.kind <> 'refund')))
+    """,
+    # 4. refunds and disputes at Stripe: a credited top-up gives back what they ask, at most its amount
+    "reversed amount matches the refunds and disputes": """
+        SELECT t.id, t.status, t.amount_cents, t.reversed_cents, COALESCE(SUM(r.amount_cents), 0) AS asked,
+               COALESCE(SUM(r.taken_cents), 0) AS taken
+        FROM topups t LEFT JOIN topup_reversals r ON r.topup_id = t.id AND r.state IN ('pending', 'taken')
+        GROUP BY t.id
+        HAVING t.reversed_cents <> COALESCE(SUM(r.taken_cents), 0)
+            OR t.reversed_cents <> CASE WHEN t.status = 'succeeded'
+                                        THEN LEAST(t.amount_cents, COALESCE(SUM(r.amount_cents), 0)) ELSE 0 END
+    """,
+    "every reversal has taken what the ledger says": """
+        SELECT r.id, r.state, r.taken_cents, COALESCE(SUM(e.delta_cents), 0) AS moved
+        FROM topup_reversals r LEFT JOIN ledger_entries e ON e.reversal_id = r.id AND e.topup_id = r.topup_id
+        GROUP BY r.id HAVING r.taken_cents <> -COALESCE(SUM(e.delta_cents), 0)
     """,
 }
 

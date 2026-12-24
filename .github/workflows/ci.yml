@@ -59,3 +59,25 @@ jobs:
       - name: Full test suite at ${{ matrix.level }}
         timeout-minutes: 8
         run: scripts/demo.sh --isolation "${{ matrix.level }}"
+
+  # The commands of the README from a checkout with the line ends that Git for Windows makes.
+  readme:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - run: git config --global core.autocrlf true
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: git ls-files --eol scripts
+      - name: Check it in one command
+        run: |
+          sed -i 's/\r$//' scripts/demo.sh  # Git Bash ignores CR in the script itself, bash on Linux does not
+          scripts/demo.sh
+      - name: Run the service
+        if: always()
+        run: |
+          docker compose --profile mock up -d --build
+          python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
+          .venv/bin/python scripts/smoke.py
+          docker compose --profile mock down

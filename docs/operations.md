@@ -116,7 +116,8 @@ The code has no defaults for `DATABASE_URL`, `STRIPE_API_KEY`, `STRIPE_WEBHOOK_S
 | `STRIPE_API_BASE`, `CONTAINER_STRIPE_API_BASE` | Address of the Stripe API for the host and for the containers; empty means `api.stripe.com` | In Compose the mock, `http://stripe-mock:12111` |
 | `JWT_SECRET` | HS256, at least 32 bytes, checked at the start | A placeholder |
 | `SERVICE_TOKEN` | Token for `/internal/*` | `dev-only-service-token` |
-| `DB_LOCK_TIMEOUT_MS`, `DB_STATEMENT_TIMEOUT_MS`, `DB_POOL_SIZE`, `TX_RETRY_ATTEMPTS` | Limits for a burst of requests | 5000, 15000, 10, 3 |
+| `DB_LOCK_TIMEOUT_MS`, `DB_STATEMENT_TIMEOUT_MS`, `TX_RETRY_ATTEMPTS` | Limits for a burst of requests | 5000, 15000, 3 |
+| `DB_POOL_SIZE`, `DB_MAX_OVERFLOW`, `DB_POOL_TIMEOUT_S` | Connections of one process: always kept, extra in a burst, and how many seconds a request waits for a free one | 10, 5, 5 |
 | `API_PORT`, `POSTGRES_PORT`, `STRIPE_MOCK_PORT` | Ports on `127.0.0.1` | 8000, 5432, 12111 |
 | `TEST_DATABASE_URL` | Database of the tests, dropped and created again | `...@127.0.0.1:5432/wallet_test` |
 | `TEST_DATABASE_ALLOW_HOST` | A host that is not local on which the tests may drop a `*_test` database; the demo stack sets `db` | Not set |
@@ -139,4 +140,4 @@ The code has no defaults for `DATABASE_URL`, `STRIPE_API_KEY`, `STRIPE_WEBHOOK_S
   SELECT id, kind, state, amount_cents, taken_cents, topup_id FROM topup_reversals ORDER BY updated_at DESC;
   SELECT owner_id, debt_cents FROM wallets WHERE debt_cents > 0 ORDER BY debt_cents DESC;
   ```
-- **`503` answers.** `provider_unavailable` means that Stripe did not answer. `database_busy` means a lock timeout or no retries left. In both cases the client repeats the request with the same `Idempotency-Key`.
+- **`503` answers.** `provider_unavailable` means that Stripe did not answer. `database_busy` means a lock timeout, no retries left or no free connection; it has `Retry-After: 1`, and the `WARNING` line of the `wallet` logger names the reason. In all cases the client repeats the request with the same `Idempotency-Key`. Many lines with `no free connection` mean that the pool is too small or that one wallet holds it.

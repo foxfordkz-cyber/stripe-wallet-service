@@ -68,6 +68,7 @@ class Database:
                     "application_name": "wallet-service",
                     "lock_timeout": str(settings.db_lock_timeout_ms),
                     "statement_timeout": str(settings.db_statement_timeout_ms),
+                    "idle_in_transaction_session_timeout": str(settings.db_idle_in_transaction_timeout_ms),
                 }
             },
         )

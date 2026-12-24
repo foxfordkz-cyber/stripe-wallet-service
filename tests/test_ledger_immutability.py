@@ -99,6 +99,50 @@ async def test_database_refuses_double_credit_and_negative_balance(stack: Stack,
     assert sqlstate(neg.value) == "23514"
 
 
+ENTRY = ("INSERT INTO ledger_entries (wallet_id, seq, kind, delta_cents, order_id) "
+         "SELECT wallet_id, 2, 'debit', -amount_cents, id FROM orders WHERE wallet_id = :w")
+
+
+async def at_commit(stack: Stack, customer: Customer, *statements: str) -> str | None:
+    """SQLSTATE of the checks that PostgreSQL makes at the commit, or None if it would accept it."""
+    async with stack.engine.connect() as conn:  # never committed: without the triggers only this test fails
+        for statement in statements:
+            await conn.execute(text(statement), {"w": customer.wallet_id})
+        try:
+            await conn.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+        except DBAPIError as exc:
+            return sqlstate(exc)
+    return None
+
+
+@pytest.mark.parametrize(
+    "statements",
+    [
+        ["UPDATE wallets SET balance_cents = balance_cents + 5000 WHERE id = :w"],
+        ["UPDATE wallets SET balance_cents = 0 WHERE id = :w"],
+        ["UPDATE wallets SET last_seq = 2 WHERE id = :w"],
+        [ENTRY],
+        [ENTRY, "UPDATE wallets SET balance_cents = 9000, last_seq = 2 WHERE id = :w"],
+        ["INSERT INTO wallets (owner_id, balance_cents) SELECT owner_id || '-rich', 5000 FROM wallets WHERE id = :w"],
+    ],
+    ids=["money from nowhere", "money gone", "number without entry", "entry without money", "another amount", "born rich"],
+)
+async def test_database_refuses_a_balance_that_the_ledger_does_not_explain(
+    stack: Stack, customer: Customer, statements: list[str]
+) -> None:
+    await customer.fund(10_000)
+    await customer.create_order("ebook-basic")
+    assert await at_commit(stack, customer, *statements) == "23514"
+
+
+async def test_database_accepts_an_entry_with_its_balance_in_any_order(stack: Stack, customer: Customer) -> None:
+    await customer.fund(10_000)
+    await customer.create_order("ebook-basic")
+    wallet = "UPDATE wallets SET balance_cents = 2000, last_seq = 2 WHERE id = :w"
+    assert await at_commit(stack, customer, ENTRY, wallet) is None
+    assert await at_commit(stack, customer, wallet, ENTRY) is None
+
+
 async def test_crash_inside_payment_transaction_leaves_no_trace(
     stack: Stack, customer: Customer, monkeypatch: pytest.MonkeyPatch
 ) -> None:

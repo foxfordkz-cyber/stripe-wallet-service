@@ -1,16 +1,21 @@
 """reconcile: closing lost webhooks and lost create responses without a background worker."""
 
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import timedelta
 
 import pytest
 from sqlalchemy import text
 
 from app.cli import duration
+from app.db import Database
 from app.payments.gateway import IntentSnapshot, ProviderUnavailable
+from app.services.topups import TopupService
 from tests.conftest import MakeCustomer, Stack
 from tests.support.customer import Customer
 from tests.support.events import event_rows, find_event, intents_for_topup, post_event, topup_row
+from tests.support.sync import held_wallet
 
 
 async def reconcile(stack: Stack, topup_id: str) -> dict:
@@ -134,6 +139,56 @@ async def test_reconcile_sweep_stops_while_stripe_is_down(
     monkeypatch.setattr(stack.services.topups.gateway, "retrieve_intent", down)
     results = await stack.services.topups.reconcile_pending(duration("300d"), batch=2)
     assert [status for _, status in results] == ["provider_unavailable"] * 2
+
+
+@asynccontextmanager
+async def impatient(stack: Stack) -> AsyncIterator[TopupService]:
+    """The service of the CLI with its own connections and a short wait for a lock."""
+    db = Database(stack.settings.model_copy(update={"db_lock_timeout_ms": 300}))
+    try:
+        yield TopupService(db, stack.services.gateway, stack.settings)
+    finally:
+        await db.dispose()
+
+
+async def test_a_busy_wallet_does_not_stop_the_sweep(stack: Stack, make_customer: MakeCustomer) -> None:
+    """The sweep starts with the oldest top-up. If the wallet of that one is always busy, a sweep that stops
+    there would never credit the money of anybody else."""
+    busy, other = await make_customer(), await make_customer()
+    stack.stripe.webhook_mode = "suppress"
+    first, second = (await busy.create_topup(3_000)).json(), (await other.create_topup(5_000)).json()
+    await busy.confirm(first, "succeed")
+    await other.confirm(second, "succeed")
+    await age(stack, [first["id"]], "3 hours")
+    await age(stack, [second["id"]], "2 hours")
+
+    async with impatient(stack) as topups:
+        async with held_wallet(stack.engine, busy.wallet_id):
+            results = dict(await topups.reconcile_pending(duration("1h")))
+        assert (results[uuid.UUID(first["id"])], results[uuid.UUID(second["id"])]) == ("database_busy", "succeeded")
+        assert (await busy.balance(), await other.balance()) == (0, 5_000)
+        assert dict(await topups.reconcile_pending(duration("1h")))[uuid.UUID(first["id"])] == "succeeded"
+    assert await busy.balance() == 3_000
+
+
+async def test_a_busy_wallet_does_not_stop_the_refunds_of_others(stack: Stack, make_customer: MakeCustomer) -> None:
+    busy, other = await make_customer(), await make_customer()
+    refunds = {}
+    for customer in (other, busy):  # Stripe lists the newest first, so the busy one is in front
+        topup = await topup_row(stack.engine, (await customer.fund(10_000))["id"])
+        stack.stripe.webhook_mode = "suppress"
+        refunds[customer.owner_id] = stack.stripe.refund(topup["stripe_payment_intent_id"], 4_000)["id"]
+        stack.stripe.webhook_mode = "deliver"
+
+    async with impatient(stack) as topups:
+        async with held_wallet(stack.engine, busy.wallet_id):
+            preview = {p.reversal.id: p.outcome for p in await topups.preview_reversals(duration("1h"))}
+            applied = dict(await topups.reconcile_reversals(duration("1h")))
+        for outcomes in (preview, applied):
+            assert (outcomes[refunds[busy.owner_id]], outcomes[refunds[other.owner_id]]) == ("database_busy", "applied")
+        assert (await busy.balance(), await other.balance()) == (10_000, 6_000)
+        assert dict(await topups.reconcile_reversals(duration("1h")))[refunds[busy.owner_id]] == "applied"
+    assert await busy.balance() == 6_000
 
 
 async def test_reconcile_unknown_topup_is_404(stack: Stack) -> None:

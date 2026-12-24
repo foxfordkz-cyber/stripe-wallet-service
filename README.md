@@ -15,7 +15,7 @@ You need Docker with Compose v2 and bash.
 ```bash
 git clone https://github.com/foxfordkz-cyber/stripe-wallet-service && cd stripe-wallet-service
 scripts/demo.sh          # $100 on the wallet, two orders of $80 paid at the same time
-scripts/demo.sh --full   # all 222 tests
+scripts/demo.sh --full   # all 236 tests
 ```
 
 The script starts PostgreSQL 17 and a test container, runs the migrations and the tests, and removes everything it created. It publishes no ports and does not read your `.env` or `DATABASE_URL`. The exit code is the one of pytest.
@@ -79,6 +79,7 @@ sequenceDiagram
 | A top-up with a payment on record is not closed as `failed` | [`test_mispaid_unbound_topup_is_not_closed_as_failed`](tests/test_webhooks.py), [`test_cancel_waiting_behind_a_mispaid_event_does_not_close_the_topup`](tests/test_webhooks.py) |
 | A crash before the commit leaves nothing behind, and a retry works | [`test_crash_inside_payment_transaction_leaves_no_trace`](tests/test_ledger_immutability.py), [`test_crash_inside_webhook_transaction_then_redelivery_applies_once`](tests/test_ledger_immutability.py) |
 | `UPDATE`, `DELETE` and `TRUNCATE` on the ledger are refused by the database | [`test_ledger_rejects_update_and_delete`](tests/test_ledger_immutability.py), [`test_ledger_rejects_truncate`](tests/test_ledger_immutability.py) |
+| A balance cannot change without a ledger entry for the same amount, also not by hand in SQL | [`test_database_refuses_a_balance_that_the_ledger_does_not_explain`](tests/test_ledger_immutability.py) |
 | A customer cannot see or change another customer's orders and top-ups | [`test_another_customer_cannot_touch_my_orders_or_topups`](tests/test_security.py) |
 | A held wallet does not block another wallet | [`test_held_wallet_does_not_block_another_wallet`](tests/test_orders_race.py) |
 

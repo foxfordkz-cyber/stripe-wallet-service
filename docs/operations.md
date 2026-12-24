@@ -118,6 +118,7 @@ The code has no defaults for `DATABASE_URL`, `STRIPE_API_KEY`, `STRIPE_WEBHOOK_S
 | `JWT_SECRET` | HS256, at least 32 bytes, checked at the start | A placeholder |
 | `SERVICE_TOKEN` | Token for `/internal/*` | `dev-only-service-token` |
 | `DB_LOCK_TIMEOUT_MS`, `DB_STATEMENT_TIMEOUT_MS`, `TX_RETRY_ATTEMPTS` | Limits for a burst of requests | 5000, 15000, 3 |
+| `DB_IDLE_IN_TRANSACTION_TIMEOUT_MS` | After this time without a statement PostgreSQL ends an open transaction and frees its locks | 10000 |
 | `DB_POOL_SIZE`, `DB_MAX_OVERFLOW`, `DB_POOL_TIMEOUT_S` | Connections of one process: always kept, extra in a burst, and how many seconds a request waits for a free one | 10, 5, 5 |
 | `API_PORT`, `POSTGRES_PORT`, `STRIPE_MOCK_PORT` | Ports on `127.0.0.1` | 8000, 5432, 12111 |
 | `TEST_DATABASE_URL` | Database of the tests, dropped and created again | `...@127.0.0.1:5432/wallet_test` |
@@ -148,7 +149,7 @@ So this release has a short pause. Stripe repeats the webhooks that it could not
 6. Decide. To apply everything in the report, run it with `--apply-reversals`. To apply only some of it, call `POST /internal/topups/{id}/reconcile` for these top-ups; it applies all refunds and disputes of that top-up.
 7. Put `reconcile` with `--apply-reversals` on cron. If old refunds must stay as they are, give it a `--reversals-within` that is shorter than the time since the release, and make it longer later, up to 120 days.
 
-**The way back.** Until the first refund or dispute is stored: stop the new version, run `alembic downgrade 0002` with the new image, start the old version. After that there is only a fix forward. The downgrade is refused, because it would delete the history, and the old image does not start on the new schema, because its `migrate` step does not know the revision.
+**The way back.** Until the first refund or dispute is stored: stop the new version, run `alembic downgrade 0002` with the new image, start the old version. After that there is only a fix forward. The downgrade is refused, because it would delete the history, and the old image does not start on the new schema, because its `migrate` step does not know the revision. A refused downgrade has already undone the migrations after `0003`, also the triggers that compare balances with the ledger: run `alembic upgrade head` before the new version starts again.
 
 ## Daily work
 
@@ -159,7 +160,9 @@ So this release has a short pause. Stripe repeats the webhooks that it could not
   - `unknown` is a payment that is not a top-up. `mismatch` needs a person, for example a dispute that is `lost` at Stripe after it was won and given back. If it is gone in the next run, an event arrived during the first one.
   - A pending top-up that turns out to be paid gets its credit and its refunds together, with or without the option.
   - It also names the webhook endpoints whose API version is older than `2024-10-28.acacia` or not known.
-  - The exit code is 1 if Stripe was not available.
+  - `database_busy` is a wallet that stayed locked for longer than the lock timeout. The run goes on without it.
+  - The exit code is 1 if Stripe was not available or a wallet was busy, so something is left for the next run.
+- **The Stripe library.** `pyproject.toml` allows one major version. The library sends its own [API version](https://docs.stripe.com/sdks/versioning) with every request, so a new major version can change the answers of Stripe. Raise it by hand, read its changelog and run the tests. The API version of the webhook endpoint is separate.
 - **What to look at when something is wrong.** `stripe_events` with `outcome = 'mismatch'`, `topups` that are `pending` for longer than the reconcile limit, `failure_code` of top-ups, and the `WARNING` and `ERROR` lines of the `wallet.topups` logger. Secrets, tokens and card data are not written to the logs.
 - **Find a payment that was not credited.** `intent_id` is the PaymentIntent at Stripe:
   ```sql
@@ -170,5 +173,12 @@ So this release has a short pause. Stripe repeats the webhooks that it could not
   ```sql
   SELECT id, kind, state, amount_cents, taken_cents, topup_id FROM topup_reversals ORDER BY updated_at DESC;
   SELECT owner_id, debt_cents FROM wallets WHERE debt_cents > 0 ORDER BY debt_cents DESC;
+  ```
+- **Compare the balances with the ledger.** The triggers of migration `0005` watch every change since that migration. A difference that is older, or that was made while they were disabled, is found by this query. It must return no rows; run it once before `0005`:
+  ```sql
+  SELECT w.id, w.balance_cents, w.debt_cents, w.last_seq, count(e.seq) AS entries, coalesce(sum(e.delta_cents), 0) AS ledger
+  FROM wallets w LEFT JOIN ledger_entries e ON e.wallet_id = w.id
+  GROUP BY w.id
+  HAVING w.balance_cents - w.debt_cents <> coalesce(sum(e.delta_cents), 0) OR w.last_seq <> count(e.seq);
   ```
 - **`503` answers.** `provider_unavailable` means that Stripe did not answer. `database_busy` means a lock timeout, no retries left or no free connection; it has `Retry-After: 1`, and the `WARNING` line of the `wallet` logger names the reason. In all cases the client repeats the request with the same `Idempotency-Key`. Many lines with `no free connection` mean that the pool is too small or that one wallet holds it.

@@ -170,7 +170,8 @@ class TopupReversal(Base):
 
 
 class LedgerEntry(Base):
-    """Append-only: triggers reject UPDATE and DELETE (migration 0001) and TRUNCATE (0002).
+    """Append-only: triggers reject UPDATE and DELETE (migration 0001) and TRUNCATE (0002). Two more (0005)
+    reject a commit in which the balance of a wallet and its entries do not change together.
 
     They stop a wrong query, not the table owner, who can drop or disable them."""
 

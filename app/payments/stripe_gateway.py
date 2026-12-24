@@ -120,6 +120,8 @@ class InvalidSignature(Exception):
 def verify_webhook(payload: bytes, signature_header: str | None, secret: str, tolerance_s: int = 300) -> dict[str, Any]:
     """Check `Stripe-Signature` (HMAC-SHA256 over "t.payload", timestamp tolerance) on the
     exact received bytes, then parse the event. Raises InvalidSignature."""
+    if signature_header is not None and not signature_header.isascii():
+        raise InvalidSignature("the header is not ASCII")  # the library would fail with a TypeError
     try:
         stripe.WebhookSignature.verify_header(payload.decode("utf-8"), signature_header, secret, tolerance_s)
         event = json.loads(payload)

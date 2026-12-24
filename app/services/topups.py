@@ -18,7 +18,7 @@ from sqlalchemy import select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings
-from app.db import Database
+from app.db import Database, DatabaseBusy
 from app.errors import IdempotencyConflict, NotFound, ProviderUnavailableError
 from app.models import StripeEvent, Topup, Wallet
 from app.payments.gateway import (
@@ -209,12 +209,16 @@ class TopupService:
 
     async def reconcile_reversals(self, created_within: timedelta) -> list[tuple[str, str]]:
         """Apply every refund and dispute created at Stripe within `created_within`.
-        Returns (Stripe ID, outcome); `unknown` is a payment that is not a top-up."""
+        Returns (Stripe ID, outcome); `unknown` is a payment that is not a top-up, `database_busy` a wallet
+        that was locked for too long and is left to the next run."""
         results: list[tuple[str, str]] = []
         for reversal, target in await self._recent_reversals(created_within):
             outcome = "unknown"
             if target is not None:
-                _, outcome = await self.apply_reversal(*target, reversal)
+                try:
+                    _, outcome = await self.apply_reversal(*target, reversal)
+                except DatabaseBusy:
+                    outcome = "database_busy"
             results.append((reversal.id, outcome))
         return results
 
@@ -230,7 +234,10 @@ class TopupService:
             else:
                 by_wallet.setdefault(target[0], []).append((target[1], reversal))
         for wallet_id, found in by_wallet.items():
-            previews += await self._preview_wallet(wallet_id, found)
+            try:
+                previews += await self._preview_wallet(wallet_id, found)
+            except DatabaseBusy:
+                previews += [ReversalPreview(reversal, "database_busy", topup_id, wallet_id) for topup_id, reversal in found]
         return previews
 
     async def _preview_wallet(
@@ -273,7 +280,8 @@ class TopupService:
         """Check every pending top-up older than `older_than`, oldest first, in pages of `batch`.
 
         All pages, not only the first: an abandoned top-up stays pending forever, so the oldest page
-        never empties and would hide newer top-ups whose success webhook was lost."""
+        never empties and would hide newer top-ups whose success webhook was lost. For the same reason
+        a wallet that is locked for too long is skipped: the next run starts with the same top-up."""
         stmt = (
             select(Topup.created_at, Topup.id)
             .where(Topup.status == "pending", Topup.created_at <= utcnow() - older_than)
@@ -292,6 +300,10 @@ class TopupService:
                     answered = True
                 except ProviderUnavailableError:
                     results.append((topup_id, "provider_unavailable"))
+                except DatabaseBusy as exc:
+                    log.warning("reconcile skipped topup_id=%s: %s", topup_id, exc)
+                    results.append((topup_id, "database_busy"))
+                    answered = True  # Stripe did answer, its answer could not be stored
             # A page without a single answer means Stripe is down: leave the rest to the next run.
             if len(page) < batch or not answered:
                 return results

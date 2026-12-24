@@ -3,6 +3,7 @@
 import asyncio
 import json
 import time
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -16,6 +17,7 @@ from app.services.locking import set_after_wallet_lock_hook
 from stripe_mock.core import sign
 from stripe_mock.gateway import MockGateway
 from tests.conftest import MakeCustomer, Stack
+from tests.support.customer import Customer
 from tests.support.events import WEBHOOK_SECRET, find_event, make_event, post_event
 from tests.support.sync import Gate, wait_blocked_by
 
@@ -99,6 +101,33 @@ async def test_lock_timeout_gives_the_connections_of_a_hot_wallet_back(stack: St
             gate.release.set()
         assert (await holder).status_code == 200
         assert await hot.balance() == 12_000
+
+
+async def test_a_stuck_transaction_does_not_hold_the_wallet_forever(stack: Stack, customer: Customer) -> None:
+    """The process freezes or its network is lost between the lock and the commit. PostgreSQL still sees an
+    open connection, so only its own timeout can end the transaction and free the wallet."""
+    await customer.fund(20_000)
+    first, second = await customer.create_order(), await customer.create_order()
+    key = str(uuid.uuid4())
+
+    async with small_app(stack, db_pool_size=2, db_idle_in_transaction_timeout_ms=500, db_lock_timeout_ms=5_000) as http:
+        device = replace(customer, http=http)
+        gate = Gate("pay", customer.wallet_id)
+        set_after_wallet_lock_hook(gate)
+        stuck = asyncio.create_task(device.pay(first["id"], key))
+        await gate.wait_locked()
+        try:
+            paid = await device.pay(second["id"])
+            assert (paid.status_code, paid.json().get("result_code")) == (200, "paid")
+            assert not stuck.done()
+        finally:
+            gate.release.set()
+            answer = await stuck
+        assert answer.status_code >= 500  # it woke up without its transaction and has written nothing
+        assert (await customer.order(first["id"]))["order"]["status"] == "created"
+        assert await customer.balance() == 12_000
+        assert (await device.pay(first["id"], key)).json()["result_code"] == "paid"
+        assert await customer.balance() == 4_000
 
 
 # --- 2. size of a webhook ---------------------------------------------------------------------

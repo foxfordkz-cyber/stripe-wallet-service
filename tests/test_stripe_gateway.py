@@ -2,12 +2,15 @@
 
 import asyncio
 import socket
+import tomllib
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
+import stripe
 import uvicorn
+from packaging.requirements import Requirement
 from sqlalchemy import text
 
 import app.cli as cli
@@ -17,9 +20,10 @@ from app.payments.gateway import ProviderUnavailable
 from app.payments.stripe_gateway import StripeGateway
 from stripe_mock.core import MockStripe
 from stripe_mock.server import app as mock_app
-from tests.conftest import Stack
+from tests.conftest import ROOT, Stack
 from tests.support.customer import Customer
 from tests.support.events import topup_row
+from tests.support.sync import held_wallet
 
 EVENTS = ["payment_intent.succeeded", "refund.created"]
 
@@ -190,6 +194,36 @@ async def test_cli_reconcile_applies_a_lost_refund(
     monkeypatch.setattr(cli, "get_settings", lambda: mock_settings.model_copy(update={"stripe_api_base": "http://127.0.0.1:9"}))
     assert await reconcile_command("--apply-reversals") == 1
     assert await reconcile_command() == 1
+
+
+async def test_cli_reconcile_reports_a_busy_wallet_and_fails(
+    stack: Stack, customer: Customer, http_mock: tuple[Settings, MockStripe],
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Cron sees the exit code, so a run that left something out must not look complete."""
+    mock_settings, core = http_mock
+    intent_id = (await topup_row(stack.engine, (await customer.fund(10_000))["id"]))["stripe_payment_intent_id"]
+    stack.stripe.webhook_mode = "suppress"
+    refund = stack.stripe.refund(intent_id, 4_000)
+    core.refunds[refund["id"]] = refund
+    monkeypatch.setattr(cli, "get_settings", lambda: mock_settings.model_copy(update={"db_lock_timeout_ms": 300}))
+    async with held_wallet(stack.engine, customer.wallet_id):
+        assert await reconcile_command() == 1
+        assert capsys.readouterr().out.splitlines() == [f"{refund['id']} database_busy refund=4000"]
+        assert await reconcile_command("--apply-reversals") == 1
+        assert capsys.readouterr().out.splitlines() == [f"{refund['id']} database_busy"]
+    assert await reconcile_command("--apply-reversals") == 0
+    assert await customer.balance() == 6_000
+
+
+def test_another_major_version_of_stripe_is_not_installed_by_itself() -> None:
+    """Each major version of the library speaks another version of the Stripe API, and before 12.5 it has no
+    `StripeClient.v1`. An image is built from this range, so the range decides what a rebuild talks to."""
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    [allowed] = [r.specifier for r in map(Requirement, project["dependencies"]) if r.name == "stripe"]
+    major = int(stripe.VERSION.split(".")[0])
+    assert stripe.VERSION in allowed
+    assert f"{major + 1}.0.0" not in allowed and f"{major - 1}.0.0" not in allowed
 
 
 async def test_list_reversals_without_an_answer_is_unavailable(settings: Settings) -> None:

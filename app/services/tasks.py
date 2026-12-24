@@ -24,7 +24,7 @@ from app.config import Settings
 from app.db import Database
 from app.models import SWEEP_KINDS, Topup, WorkerTask
 
-KILLED = "the worker stopped in the middle of every attempt"
+KILLED = "the worker stopped in the middle of the last attempt"
 
 
 class TaskQueue:

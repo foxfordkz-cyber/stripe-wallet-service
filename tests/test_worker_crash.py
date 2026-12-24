@@ -131,5 +131,5 @@ async def test_a_task_that_kills_its_worker_every_time_is_given_up(stand: Stand,
         await worker.says(f"gave up {topup_id} after 2 attempts")
     task = await stand.task(topup_id)
     assert task is not None and task["gave_up_at"] is not None
-    assert task["last_error"] == "the worker stopped in the middle of every attempt"
+    assert task["last_error"] == "the worker stopped in the middle of the last attempt"
     assert await customer.balance() == 0

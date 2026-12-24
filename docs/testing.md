@@ -11,8 +11,8 @@ It waits for a `pg_isready` health check, runs `alembic upgrade head` and `alemb
 | Command | What it runs |
 | --- | --- |
 | `scripts/demo.sh` | $100 against two orders of $80: 3 tests |
-| `scripts/demo.sh --full` | All 236 tests at READ COMMITTED |
-| `scripts/demo.sh --isolation "repeatable read"` | All 236 tests at another isolation level (also `serializable`) |
+| `scripts/demo.sh --full` | All 272 tests at READ COMMITTED |
+| `scripts/demo.sh --isolation "repeatable read"` | All 272 tests at another isolation level (also `serializable`) |
 | `scripts/demo.sh -- ARGS` | pytest with your arguments |
 
 [CI](../.github/workflows/ci.yml) runs `ruff check .`, the first two commands, and the third one for both levels. It runs on every pull request and on every push to `main`.
@@ -76,6 +76,17 @@ The tests of [`test_worker_crash.py`](../tests/test_worker_crash.py) start `pyth
 
 `DatabaseProxy` in [`tests/support/worker.py`](../tests/support/worker.py) is a small TCP proxy between one worker and PostgreSQL. Closing it takes the database away from this worker only. The tests that send SIGTERM are skipped on Windows, which has no such signal for another process; CI runs them.
 
+**Do the tests catch a mistake?** In [run 51646708304](https://github.com/foxfordkz-cyber/stripe-wallet-service/actions/runs/51646708304) each job broke one line of the worker and ran the 35 tests of the two files. It is red on purpose, and its workflow is not in the repository any more.
+
+| The worker | Failed tests |
+| --- | --- |
+| Confirms a task before the work is done, as Celery does by default | 14. In two of them the worker without `--apply-reversals` lost a refund: the wallet had 5,000 instead of 3,000 |
+| Takes a task without a lease | 2 |
+| Does not check whose lease it is when it finishes a task | 2 |
+| Does not count the attempt when it takes a task | 11 |
+| Ignores SIGTERM | 8 |
+| Ends when the database is away | 2 |
+
 ## Isolation levels
 
 The service does not set an isolation level for its writes, so they run at the server default, `default_transaction_isolation`. The design relies on READ COMMITTED: after waiting for `FOR UPDATE`, the next statement sees what the other transaction committed. At REPEATABLE READ and SERIALIZABLE the snapshot is taken by the first statement and can be [older than the lock](https://www.postgresql.org/docs/17/applevel-consistency.html#NON-SERIALIZABLE-CONSISTENCY).
@@ -116,4 +127,4 @@ Not tested: at SERIALIZABLE PostgreSQL may also cancel one of the short reads wi
 | [test_limits.py](../tests/test_limits.py) | 6 | No free connection is `503` with `Retry-After` for a read, a write and a webhook, and the lock timeout frees the connections of a hot wallet. PostgreSQL ends a stuck transaction and frees its wallet. A webhook of exactly 1 MiB is accepted, one byte more is `413`, also without or with a false `Content-Length` |
 | [test_db_safety.py](../tests/test_db_safety.py) | 12 | The guard of the test database accepts only a disposable `*_test` on a local or named host, and refuses `wallet`, `postgres`, names with quotes, remote hosts, other databases than PostgreSQL and the address from `DATABASE_URL` |
 
-The number of tests over time, from `pytest --collect-only -q` on each commit: 71 at `ce32a18`, 110 at `c5b6616` and `9a8dbb4`, 122 after pull request #1 (`82db4fa`), 142 after #6 (`754bed2`), 150 after #7 (`5fe4a0f`), 222 after #9 (`0fa8488`), 236 now. Older versions of the README also said 109; that number was one too low.
+The number of tests over time, from `pytest --collect-only -q` on each commit: 71 at `ce32a18`, 110 at `c5b6616` and `9a8dbb4`, 122 after pull request #1 (`82db4fa`), 142 after #6 (`754bed2`), 150 after #7 (`5fe4a0f`), 222 after #9 (`0fa8488`), 236 after #11 (`77039f2`), 272 now. Older versions of the README also said 109; that number was one too low.

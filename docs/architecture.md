@@ -249,7 +249,7 @@ After every test an independent check reads the database in one snapshot and che
 - **A dispute that is lost after it was won stays `returned`.** An event about it looks like a late one and is ignored. `reconcile` reports it as `mismatch` on every run, and a person has to decide: the money is not taken a second time.
 - **The version before refunds and disputes cannot run next to this one**, and after the first stored refund there is no way back to it. The order of the release is in [operations.md](operations.md#release-with-refunds-and-disputes-migrations-0003-and-0004).
 - **Refunds and disputes of other payments** in the same Stripe account are stored as `mismatch`, because the service does not know their PaymentIntent.
-- **Abandoned top-ups do not close by themselves**, and every reconcile makes a request to Stripe for each `pending` top-up older than the limit. A lock timeout on one wallet (`database_busy`) stops the whole CLI run, and the next run does the rest.
+- **Abandoned top-ups do not close by themselves**, and every reconcile makes a request to Stripe for each `pending` top-up older than the limit. A wallet that stays locked is skipped with `database_busy`, and the next run tries it again.
 - **An `sk_live_` key is not refused at the start.** It cannot take money: every top-up ends as `provider_mismatch` without a secret.
 - **Above READ COMMITTED more transactions are re-run**, and with the default 3 attempts a burst on one wallet gives `503` ([testing.md](testing.md#isolation-levels)).
 - No partial refunds of an order, no withdrawals, no other currencies.

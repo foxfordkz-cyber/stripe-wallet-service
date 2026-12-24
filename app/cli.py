@@ -23,6 +23,8 @@ from app.payments.gateway import REFUND_EVENTS_SINCE, ProviderRejected, Provider
 from app.payments.stripe_gateway import StripeGateway
 from app.services.topups import TopupService
 
+# Outcomes of something that this run could not finish.
+UNFINISHED = frozenset({"provider_unavailable", "database_busy"})
 _UNITS = {"s": "seconds", "m": "minutes", "h": "hours", "d": "days"}
 
 
@@ -82,7 +84,8 @@ async def reconcile(older_than: timedelta, reversals_within: timedelta, may_appl
     print(f"reconciled {len(results)} pending top-up(s), {len(reversals or [])} refund(s) and dispute(s)", file=sys.stderr)
     if not may_apply_reversals:
         print("refunds and disputes were only reported; --apply-reversals applies them", file=sys.stderr)
-    return 1 if reversals is None or any(status == "provider_unavailable" for _, status in results) else 0
+    outcomes = [outcome.split()[0] for _, outcome in [*results, *(reversals or [])]]
+    return 1 if reversals is None or UNFINISHED.intersection(outcomes) else 0
 
 
 async def create_wallet(owner_id: str) -> int:

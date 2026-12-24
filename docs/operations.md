@@ -160,7 +160,8 @@ So this release has a short pause. Stripe repeats the webhooks that it could not
   - `unknown` is a payment that is not a top-up. `mismatch` needs a person, for example a dispute that is `lost` at Stripe after it was won and given back. If it is gone in the next run, an event arrived during the first one.
   - A pending top-up that turns out to be paid gets its credit and its refunds together, with or without the option.
   - It also names the webhook endpoints whose API version is older than `2024-10-28.acacia` or not known.
-  - The exit code is 1 if Stripe was not available.
+  - `database_busy` is a wallet that stayed locked for longer than the lock timeout. The run goes on without it.
+  - The exit code is 1 if Stripe was not available or a wallet was busy, so something is left for the next run.
 - **What to look at when something is wrong.** `stripe_events` with `outcome = 'mismatch'`, `topups` that are `pending` for longer than the reconcile limit, `failure_code` of top-ups, and the `WARNING` and `ERROR` lines of the `wallet.topups` logger. Secrets, tokens and card data are not written to the logs.
 - **Find a payment that was not credited.** `intent_id` is the PaymentIntent at Stripe:
   ```sql

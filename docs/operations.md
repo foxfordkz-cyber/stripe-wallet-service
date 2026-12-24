@@ -118,6 +118,7 @@ The code has no defaults for `DATABASE_URL`, `STRIPE_API_KEY`, `STRIPE_WEBHOOK_S
 | `JWT_SECRET` | HS256, at least 32 bytes, checked at the start | A placeholder |
 | `SERVICE_TOKEN` | Token for `/internal/*` | `dev-only-service-token` |
 | `DB_LOCK_TIMEOUT_MS`, `DB_STATEMENT_TIMEOUT_MS`, `TX_RETRY_ATTEMPTS` | Limits for a burst of requests | 5000, 15000, 3 |
+| `DB_IDLE_IN_TRANSACTION_TIMEOUT_MS` | After this time without a statement PostgreSQL ends an open transaction and frees its locks | 10000 |
 | `DB_POOL_SIZE`, `DB_MAX_OVERFLOW`, `DB_POOL_TIMEOUT_S` | Connections of one process: always kept, extra in a burst, and how many seconds a request waits for a free one | 10, 5, 5 |
 | `API_PORT`, `POSTGRES_PORT`, `STRIPE_MOCK_PORT` | Ports on `127.0.0.1` | 8000, 5432, 12111 |
 | `TEST_DATABASE_URL` | Database of the tests, dropped and created again | `...@127.0.0.1:5432/wallet_test` |

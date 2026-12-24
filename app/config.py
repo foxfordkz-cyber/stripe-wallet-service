@@ -25,6 +25,9 @@ class Settings(BaseSettings):
     # Bounded waits: a request never queues forever behind a held wallet lock.
     db_lock_timeout_ms: int = 5_000
     db_statement_timeout_ms: int = 15_000
+    # PostgreSQL ends a transaction that holds its locks and sends nothing. The code never waits inside one, so
+    # this is a frozen process or a lost network, and the wallet would stay locked until TCP gives up.
+    db_idle_in_transaction_timeout_ms: int = 10_000
     # Retries of a whole transaction on 40P01 (deadlock) / 40001 (serialization failure).
     tx_retry_attempts: int = 3
 

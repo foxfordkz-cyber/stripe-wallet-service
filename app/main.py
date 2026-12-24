@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 
 from app.api import internal, orders, topups, wallet, webhooks
 from app.api.deps import Services
@@ -26,6 +27,12 @@ log = logging.getLogger("wallet")
 
 def _error(status: int, code: str, message: str, **extra: object) -> JSONResponse:
     return JSONResponse(status_code=status, content={"error": {"code": code, "message": message, **extra}})
+
+
+def _busy() -> JSONResponse:
+    response = _error(503, "database_busy", "try again with the same Idempotency-Key")
+    response.headers["Retry-After"] = "1"
+    return response
 
 
 def create_app(settings: Settings | None = None, gateway: PaymentGateway | None = None) -> FastAPI:
@@ -67,7 +74,14 @@ def create_app(settings: Settings | None = None, gateway: PaymentGateway | None 
     @app.exception_handler(DatabaseBusy)
     async def db_busy(_: Request, exc: DatabaseBusy) -> JSONResponse:
         log.warning("database busy: %s", exc.sqlstate)
-        return _error(503, "database_busy", "try again with the same Idempotency-Key")
+        return _busy()
+
+    # Not a DBAPIError: the pool gives up before a statement is sent. Handled here and not in db.py,
+    # because reads without a transaction runner take a connection too.
+    @app.exception_handler(PoolTimeout)
+    async def no_free_connection(_: Request, exc: PoolTimeout) -> JSONResponse:
+        log.warning("database busy: no free connection: %s", exc)
+        return _busy()
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:

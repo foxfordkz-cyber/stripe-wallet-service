@@ -5,6 +5,8 @@ transaction at the server's default isolation level (READ COMMITTED unless someb
 it; the tests run at all three), commit before the result is returned. A deadlock (40P01),
 serialization failure (40001) or unique conflict (23505) re-runs the whole function with
 jitter; lock/statement timeouts and exhausted retries surface as `DatabaseBusy` (HTTP 503).
+If no connection becomes free in time, SQLAlchemy raises its own `TimeoutError`, which is not a
+`DBAPIError`. It passes through here, and app/main.py turns it into the same 503.
 """
 
 import asyncio

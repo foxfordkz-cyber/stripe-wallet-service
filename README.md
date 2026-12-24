@@ -15,7 +15,7 @@ You need Docker with Compose v2 and bash.
 ```bash
 git clone https://github.com/foxfordkz-cyber/stripe-wallet-service && cd stripe-wallet-service
 scripts/demo.sh          # $100 on the wallet, two orders of $80 paid at the same time
-scripts/demo.sh --full   # all 201 tests
+scripts/demo.sh --full   # all 209 tests
 ```
 
 The script starts PostgreSQL 17 and a test container, runs the migrations and the tests, and removes everything it created. It publishes no ports and does not read your `.env` or `DATABASE_URL`. The exit code is the one of pytest.

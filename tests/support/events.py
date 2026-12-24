@@ -39,7 +39,7 @@ async def post_event(
     *,
     secret: str = WEBHOOK_SECRET,
     timestamp: int | None = None,
-    signature: str | None = None,
+    signature: str | bytes | None = None,
 ) -> httpx.Response:
     payload = json.dumps({k: v for k, v in event.items() if k != "delivered"}).encode()
     header = signature if signature is not None else sign(payload, secret, timestamp)

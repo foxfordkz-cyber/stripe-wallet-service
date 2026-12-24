@@ -1,4 +1,4 @@
-"""Migrations 0002 to 0004 on a database that already holds money: up, down and up again."""
+"""Migrations 0002 to 0005 on a database that already holds money: up, down and up again."""
 
 import asyncio
 import os
@@ -95,6 +95,31 @@ async def test_truncate_trigger_goes_up_and_down_over_existing_rows(scratch: Asy
     await alembic(scratch, "downgrade", "base")
     async with scratch.connect() as conn:
         assert await conn.scalar(text("SELECT to_regclass('ledger_entries')")) is None
+
+
+async def test_balance_triggers_go_up_and_down_over_existing_rows(scratch: AsyncEngine) -> None:
+    forged = "UPDATE wallets SET balance_cents = 5000; SET CONSTRAINTS ALL IMMEDIATE"
+
+    async def forge() -> str | None:
+        async with scratch.connect() as conn:  # never committed
+            try:
+                for statement in forged.split(";"):
+                    await conn.execute(text(statement))
+            except DBAPIError as exc:
+                return sqlstate(exc)
+        return None
+
+    await alembic(scratch, "upgrade", "0004")
+    await paid_wallet(scratch)
+    rows = await ledger(scratch)
+    assert await forge() is None
+    await alembic(scratch, "upgrade", "0005")
+    assert await forge() == "23514"
+    await alembic(scratch, "downgrade", "0004")
+    assert await forge() is None
+    await alembic(scratch, "upgrade", "0005")
+    assert await forge() == "23514"
+    assert await ledger(scratch) == rows
 
 
 async def paid_wallet(engine: AsyncEngine) -> dict[str, object]:

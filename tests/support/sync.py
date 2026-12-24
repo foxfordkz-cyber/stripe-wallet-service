@@ -8,7 +8,8 @@ waits on that lock before the test lets the first one go.
 
 import asyncio
 import uuid
-from collections.abc import Awaitable, Iterable
+from collections.abc import AsyncIterator, Awaitable, Iterable
+from contextlib import asynccontextmanager
 from typing import Any
 
 from sqlalchemy import text
@@ -57,6 +58,14 @@ async def wait_blocked_by(engine: AsyncEngine, blocker_pid: int, count: int = 1)
             if asyncio.get_running_loop().time() > deadline:
                 raise AssertionError(f"expected {count} backend(s) blocked by pid {blocker_pid}, got {pids}")
             await asyncio.sleep(0.01)
+
+
+@asynccontextmanager
+async def held_wallet(engine: AsyncEngine, wallet_id: uuid.UUID) -> AsyncIterator[None]:
+    """Another connection holds the wallet row, as a slow or stuck transaction does."""
+    async with engine.connect() as conn:
+        await conn.execute(text("SELECT 1 FROM wallets WHERE id = :w FOR UPDATE"), {"w": wallet_id})
+        yield
 
 
 async def gather_all(*aws: Awaitable[Any] | Iterable[Awaitable[Any]]) -> list[Any]:

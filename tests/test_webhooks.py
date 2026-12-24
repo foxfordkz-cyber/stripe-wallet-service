@@ -30,7 +30,7 @@ async def pending_confirmed(stack: Stack, customer: Customer, amount: int = 5_00
     return created, intent_id
 
 
-@pytest.mark.parametrize("variant", ["bad_mac", "wrong_secret", "stale", "missing"])
+@pytest.mark.parametrize("variant", ["bad_mac", "wrong_secret", "stale", "missing", "not_ascii"])
 async def test_bad_signature_is_rejected_and_changes_nothing(stack: Stack, customer: Customer, variant: str) -> None:
     created, intent_id = await pending_confirmed(stack, customer)
     event = find_event(stack.stripe, intent_id, "payment_intent.succeeded")
@@ -39,6 +39,7 @@ async def test_bad_signature_is_rejected_and_changes_nothing(stack: Stack, custo
         "wrong_secret": {"secret": "whsec_attacker"},
         "stale": {"timestamp": int(time.time()) - 3600},
         "missing": {"signature": ""},
+        "not_ascii": {"signature": f"t={int(time.time())},v1=é".encode()},
     }[variant]
     r = await post_event(stack.http, event, **kwargs)
     assert (r.status_code, r.json()["error"]["code"]) == (400, "invalid_signature")

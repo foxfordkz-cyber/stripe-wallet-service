@@ -1,4 +1,4 @@
-"""In-memory PaymentIntent model with Stripe-like behaviour and signed webhook events.
+"""In-memory PaymentIntents, refunds and disputes with Stripe-like behaviour and signed webhook events.
 
 The same core runs behind HTTP (stripe_mock/server.py, compose profile `mock`) and in-process
 (stripe_mock/gateway.py, tests). Fault injection covers the cases in docs/architecture.md:
@@ -57,6 +57,9 @@ class MockStripe:
     webhook_mode: WebhookMode = "deliver"
     webhook_delay_s: float = 0.0
     intents: dict[str, dict[str, Any]] = field(default_factory=dict)
+    refunds: dict[str, dict[str, Any]] = field(default_factory=dict)
+    disputes: dict[str, dict[str, Any]] = field(default_factory=dict)
+    webhook_endpoints: list[dict[str, Any]] = field(default_factory=list)
     events: dict[str, dict[str, Any]] = field(default_factory=dict)
     # idempotency key -> (request fingerprint, response snapshot)
     _idempotency: dict[str, tuple[str, dict[str, Any]]] = field(default_factory=dict)
@@ -122,6 +125,77 @@ class MockStripe:
         self._emit("payment_intent.canceled", intent)
         return copy.deepcopy(intent)
 
+    def list_objects(
+        self, kind: Literal["refund", "dispute"], *, payment_intent: str | None = None, created_gte: int = 0,
+        limit: int = 10, starting_after: str | None = None,
+    ) -> dict[str, Any]:
+        """GET /v1/refunds and /v1/disputes: newest first, in pages."""
+        store = self.refunds if kind == "refund" else self.disputes
+        rows = [o for o in reversed(store.values())
+                if payment_intent in (None, o["payment_intent"]) and o["created"] >= created_gte]
+        if starting_after is not None:
+            rows = rows[[o["id"] for o in rows].index(starting_after) + 1:]
+        return {"object": "list", "url": f"/v1/{kind}s", "has_more": len(rows) > limit,
+                "data": copy.deepcopy(rows[:limit])}
+
+    # --- what the Stripe Dashboard and the bank of the customer would do -----------------
+
+    def refund(self, intent_id: str, amount: int | None = None, status: str = "succeeded") -> dict[str, Any]:
+        intent = self._paid(intent_id)
+        live = sum(r["amount"] for r in self.refunds.values()
+                   if r["payment_intent"] == intent_id and r["status"] not in ("failed", "canceled"))
+        amount = intent["amount_received"] - live if amount is None else amount
+        if not 0 < amount <= intent["amount_received"] - live:
+            raise MockError(400, "invalid_request_error", "charge_already_refunded", "more than the rest of the charge")
+        refund = {
+            "id": _id("re"), "object": "refund", "amount": amount, "charge": f"ch_{intent_id[3:]}",
+            "created": int(time.time()), "currency": intent["currency"], "metadata": {}, "payment_intent": intent_id,
+            "reason": None, "status": status,
+        }
+        self.refunds[refund["id"]] = refund
+        self._emit("refund.created", refund)
+        return copy.deepcopy(refund)
+
+    def update_refund(self, refund_id: str, status: str) -> dict[str, Any]:
+        """A pending refund succeeds, or a refund fails, possibly weeks after it succeeded."""
+        refund = self._find(self.refunds, refund_id)
+        refund["status"] = status
+        if status == "failed":
+            refund["failure_reason"] = "expired_or_canceled_card"
+        self._emit("refund.failed" if status == "failed" else "refund.updated", refund)
+        return copy.deepcopy(refund)
+
+    def dispute(self, intent_id: str, amount: int | None = None, status: str = "needs_response") -> dict[str, Any]:
+        """The amount can differ from the payment, also upwards."""
+        intent = self._paid(intent_id)
+        dispute = {
+            "id": _id("du"), "object": "dispute", "amount": intent["amount_received"] if amount is None else amount,
+            "charge": f"ch_{intent_id[3:]}", "created": int(time.time()), "currency": intent["currency"],
+            "is_charge_refundable": status.startswith("warning_"), "livemode": False, "metadata": {},
+            "payment_intent": intent_id, "reason": "fraudulent", "status": status,
+        }
+        self.disputes[dispute["id"]] = dispute
+        self._emit("charge.dispute.created", dispute)
+        if not status.startswith("warning_"):
+            self._emit("charge.dispute.funds_withdrawn", dispute)
+        return copy.deepcopy(dispute)
+
+    def update_dispute(self, dispute_id: str, status: str) -> dict[str, Any]:
+        dispute = self._find(self.disputes, dispute_id)
+        dispute["status"] = status
+        closed = status in ("won", "lost", "warning_closed")
+        self._emit("charge.dispute.closed" if closed else "charge.dispute.updated", dispute)
+        if status == "won":
+            self._emit("charge.dispute.funds_reinstated", dispute)
+        return copy.deepcopy(dispute)
+
+    def _paid(self, intent_id: str) -> dict[str, Any]:
+        intent = self._get(intent_id)
+        if intent["status"] != "succeeded":
+            raise MockError(400, "invalid_request_error", "payment_intent_unexpected_state",
+                            f"PaymentIntent has a status of {intent['status']}: it has no charge")
+        return intent
+
     # --- what Stripe.js and the card network would do -----------------------------------
 
     def confirm(self, intent_id: str, client_secret: str, outcome: Literal["succeed", "decline", "processing"]) -> dict[str, Any]:
@@ -159,14 +233,14 @@ class MockStripe:
 
     # --- events -------------------------------------------------------------------------
 
-    def _emit(self, event_type: str, intent: dict[str, Any]) -> dict[str, Any]:
+    def _emit(self, event_type: str, obj: dict[str, Any]) -> dict[str, Any]:
         event = {
             "id": _id("evt"),
             "object": "event",
             "type": event_type,
             "created": int(time.time()),
             "livemode": False,
-            "data": {"object": copy.deepcopy(intent)},
+            "data": {"object": copy.deepcopy(obj)},
             "delivered": False,
         }
         self.events[event["id"]] = event
@@ -211,8 +285,11 @@ class MockStripe:
             await asyncio.gather(*list(self._tasks), return_exceptions=True)
 
     def _get(self, intent_id: str) -> dict[str, Any]:
+        return self._find(self.intents, intent_id)
+
+    @staticmethod
+    def _find(store: dict[str, dict[str, Any]], object_id: str) -> dict[str, Any]:
         try:
-            return self.intents[intent_id]
+            return store[object_id]
         except KeyError:
-            raise MockError(404, "invalid_request_error", "resource_missing",
-                            f"No such payment_intent: '{intent_id}'") from None
+            raise MockError(404, "invalid_request_error", "resource_missing", f"No such object: '{object_id}'") from None

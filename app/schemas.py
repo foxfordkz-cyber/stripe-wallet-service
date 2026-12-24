@@ -34,16 +34,19 @@ class OrderCreate(BaseModel):
 
 class WalletOut(_Out):
     balance_cents: int
+    # Above zero only if Stripe took back money that was already spent; the balance is zero then.
+    debt_cents: int
     currency: Currency = "usd"
     last_seq: int
 
 
 class EntryOut(_Out):
     seq: int
-    kind: Literal["topup", "debit", "refund"]
+    kind: Literal["topup", "debit", "refund", "reversal", "reversal_return"]
     delta_cents: int
     order_id: uuid.UUID | None
     topup_id: uuid.UUID | None
+    reversal_id: str | None  # the refund or dispute at Stripe
     created_at: datetime
 
 
@@ -53,6 +56,7 @@ class TopupOut(_Out):
     currency: Currency = "usd"
     status: Literal["pending", "succeeded", "failed"]
     failure_code: str | None
+    reversed_cents: int  # taken back by refunds and disputes at Stripe
     created_at: datetime
     updated_at: datetime
 

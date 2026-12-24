@@ -66,10 +66,12 @@ The mock can also break things on purpose:
 | `POST /control/faults {"fail_next_create": "lose_response"}` | The next create works but its answer is lost. Also `"unavailable"` and `"reject"` |
 | `POST /control/payment_intents/{pi}/confirm` with `"outcome": "decline"` or `"processing"` | The card is declined, or the payment stays in progress |
 | `POST /control/payment_intents/{pi}/finish_processing` | Ends a payment in progress |
+| `POST /control/payment_intents/{pi}/refund {"amount": 3000}` | Refunds a payment, here partly. With `"status": "pending"` it can be ended later by `POST /control/refunds/{re} {"status": "succeeded"}`, `"failed"` or `"canceled"` |
+| `POST /control/payment_intents/{pi}/dispute {}` | Opens a dispute of the full payment. `POST /control/disputes/{du} {"status": "won"}` or `"lost"` ends it |
 | `GET /control/events` | All events and whether they were delivered |
 | `POST /control/events/{id}/redeliver {"new_id": true}` | Sends an event again, here under a new ID |
 
-A lost webhook is repaired by `POST /internal/topups/{id}/reconcile` with `Authorization: Bearer <SERVICE_TOKEN>`.
+A lost webhook, also of a refund or dispute, is repaired by `POST /internal/topups/{id}/reconcile` with `Authorization: Bearer <SERVICE_TOKEN>`.
 
 ## Real Stripe test keys
 
@@ -78,8 +80,9 @@ This way uses the same gateway code ([app/payments/stripe_gateway.py](../app/pay
 1. Install the [Stripe CLI](https://docs.stripe.com/stripe-cli) and run `stripe login`.
 2. Forward the webhooks and copy the `whsec_...` that it prints:
    ```bash
-   stripe listen --forward-to 127.0.0.1:8000/webhooks/stripe --events payment_intent.created,payment_intent.processing,payment_intent.succeeded,payment_intent.payment_failed,payment_intent.canceled
+   stripe listen --latest --forward-to 127.0.0.1:8000/webhooks/stripe --events payment_intent.created,payment_intent.processing,payment_intent.succeeded,payment_intent.payment_failed,payment_intent.canceled,refund.created,refund.updated,refund.failed,charge.dispute.created,charge.dispute.updated,charge.dispute.closed,charge.dispute.funds_withdrawn,charge.dispute.funds_reinstated
    ```
+   `--latest` is needed: without it the events have the default API version of the account, and before `2024-10-28.acacia` Stripe sends no `refund.*` events for card payments ([changelog](https://docs.stripe.com/changelog/acacia/2024-10-28/refund-webhook-update)). A webhook endpoint in the Dashboard needs the same event types and also an API version of `2024-10-28.acacia` or newer. The version is [chosen when the endpoint is created](https://docs.stripe.com/api/webhook_endpoints/object) and cannot be changed later.
 3. Copy `.env.example` to `.env` and set:
    ```ini
    # A test key only: the service treats a livemode payment as a mismatch.
@@ -122,14 +125,49 @@ The code has no defaults for `DATABASE_URL`, `STRIPE_API_KEY`, `STRIPE_WEBHOOK_S
 
 `docker-compose.yml` does not pass the `DB_*` and `TX_*` limits to the containers. To change them there, add them to `x-app-env`. If the database runs at REPEATABLE READ or SERIALIZABLE, raise `TX_RETRY_ATTEMPTS`; see [testing.md](testing.md#isolation-levels).
 
+## Release with refunds and disputes (migrations 0003 and 0004)
+
+**The version before this one cannot run next to the new one.** On the new schema it has three faults:
+
+- It answers `204` to events about refunds and disputes and does not store them, so Stripe does not send them again.
+- `GET /v1/wallet/entries` gives `500` for a wallet that has a `reversal` entry.
+- For a wallet with a debt, a top-up or a cancelled order gives `500`, because it changes the balance and leaves the debt.
+
+So this release has a short pause. Stripe repeats the webhooks that it could not deliver.
+
+1. Build the new image (`docker compose build`). Then stop the cron job with `reconcile` and every old process: `docker compose stop api`.
+2. Migrate: `docker compose run --rm migrate`. `0003` takes exclusive locks for a moment and reads no table, `0004` reads the tables while others can read and write. A migration waits at most 5 seconds for a table lock. Then it fails with `lock timeout`, and that migration changes nothing: end the long query or backup and start it again.
+3. Start the new version: `docker compose up -d api`.
+4. At Stripe, turn on the eight event types about refunds and disputes for the endpoint (list in [Real Stripe test keys](#real-stripe-test-keys)). The API version of the endpoint must be `2024-10-28.acacia` or newer. If it is older, create a new endpoint.
+5. Run `reconcile` once **without** `--apply-reversals` and read the report. Refunds and disputes of the last 120 days that the old version ignored are in it as `would_apply`, with the balance and the debt that the wallet would have after it:
+   ```text
+   re_1 would_apply refund=4000 topup=91d2... wallet=6f1c... balance=0 debt=2000
+   ```
+   A debt cannot be undone: the ledger is append-only, and there is no command to write a debt off. The wallet gets `409 wallet_in_debt` until new money covers it.
+6. Decide. To apply everything in the report, run it with `--apply-reversals`. To apply only some of it, call `POST /internal/topups/{id}/reconcile` for these top-ups; it applies all refunds and disputes of that top-up.
+7. Put `reconcile` with `--apply-reversals` on cron. If old refunds must stay as they are, give it a `--reversals-within` that is shorter than the time since the release, and make it longer later, up to 120 days.
+
+**The way back.** Until the first refund or dispute is stored: stop the new version, run `alembic downgrade 0002` with the new image, start the old version. After that there is only a fix forward. The downgrade is refused, because it would delete the history, and the old image does not start on the new schema, because its `migrate` step does not know the revision.
+
 ## Daily work
 
 - **Migrations.** The `migrate` service runs `alembic upgrade head` before `api` starts. For a new migration run `alembic revision -m "..."` (the template is `migrations/script.py.mako`), then `alembic check` must say "No new upgrade operations detected".
-- **Reconcile.** `docker compose exec api python -m app.cli reconcile --older-than 15m` goes through all `pending` top-ups older than the limit and prints `topup_id status` for each. The exit code is 1 if Stripe was not available. Put it on cron: there is no scheduler in the service.
+- **Reconcile.** `docker compose exec api python -m app.cli reconcile --older-than 15m` goes through all `pending` top-ups older than the limit and prints `topup_id status` for each. Then it reads the refunds and disputes created at Stripe in the last 120 days (`--reversals-within 120d`).
+  - **Without `--apply-reversals` it only reports them** and changes no row for them. `would_apply` is a refund or dispute that is not in the wallet yet, with the balance and the debt after it.
+  - With `--apply-reversals` it applies them and prints those that changed something or did not fit. This is the line for cron, after the [first run](#release-with-refunds-and-disputes-migrations-0003-and-0004): `reconcile --older-than 15m --apply-reversals`. There is no scheduler in the service.
+  - `unknown` is a payment that is not a top-up. `mismatch` needs a person, for example a dispute that is `lost` at Stripe after it was won and given back. If it is gone in the next run, an event arrived during the first one.
+  - A pending top-up that turns out to be paid gets its credit and its refunds together, with or without the option.
+  - It also names the webhook endpoints whose API version is older than `2024-10-28.acacia` or not known.
+  - The exit code is 1 if Stripe was not available.
 - **What to look at when something is wrong.** `stripe_events` with `outcome = 'mismatch'`, `topups` that are `pending` for longer than the reconcile limit, `failure_code` of top-ups, and the `WARNING` and `ERROR` lines of the `wallet.topups` logger. Secrets, tokens and card data are not written to the logs.
 - **Find a payment that was not credited.** `intent_id` is the PaymentIntent at Stripe:
   ```sql
   SELECT created_at, topup_id, intent_id, event_type, detail
   FROM stripe_events WHERE outcome = 'mismatch' ORDER BY created_at DESC;
+  ```
+- **Refunds, disputes and debts.** Every refund and dispute of a top-up with its state, and the wallets that owe money:
+  ```sql
+  SELECT id, kind, state, amount_cents, taken_cents, topup_id FROM topup_reversals ORDER BY updated_at DESC;
+  SELECT owner_id, debt_cents FROM wallets WHERE debt_cents > 0 ORDER BY debt_cents DESC;
   ```
 - **`503` answers.** `provider_unavailable` means that Stripe did not answer. `database_busy` means a lock timeout or no retries left. In both cases the client repeats the request with the same `Idempotency-Key`.

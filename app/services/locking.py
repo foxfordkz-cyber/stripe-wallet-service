@@ -1,6 +1,7 @@
 """The single lock order (docs/architecture.md, section 3):
 
-1. the wallet row, 2. one order or one top-up row of that wallet, 3. the command/event row.
+1. the wallet row, 2. one order or one top-up row of that wallet, 3. the reversals of that top-up,
+4. the command/event row.
 
 Every write path takes its locks through these helpers. `populate_existing` makes the ORM
 return the row as it is after the lock wait, not a version cached earlier in the session.
@@ -13,7 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.errors import NotFound
-from app.models import Order, Topup, Wallet
+from app.models import Order, Topup, TopupReversal, Wallet
 
 # Test-only synchronisation point, called right after the wallet lock is taken.
 # Arguments: the session holding the lock, wallet id and the operation name ("pay", "cancel", ...).
@@ -65,6 +66,17 @@ async def lock_topup_by_key(session: AsyncSession, wallet_id: uuid.UUID, create_
     return await _locked(session, select(Topup).where(Topup.wallet_id == wallet_id, Topup.create_key == create_key))
 
 
+async def lock_reversals(session: AsyncSession, topup: Topup) -> list[TopupReversal]:
+    """Refunds and disputes of a locked top-up, oldest first."""
+    stmt = (
+        select(TopupReversal)
+        .where(TopupReversal.wallet_id == topup.wallet_id, TopupReversal.topup_id == topup.id)
+        .order_by(TopupReversal.created_at, TopupReversal.id)
+    )
+    result = await session.execute(stmt.with_for_update().execution_options(populate_existing=True))
+    return list(result.scalars())
+
+
 # --- unlocked lookups, used only to route to the right wallet before locking ------------
 
 
@@ -81,3 +93,10 @@ async def wallet_id_of_order(session: AsyncSession, order_id: uuid.UUID) -> uuid
 
 async def wallet_id_of_topup(session: AsyncSession, topup_id: uuid.UUID) -> uuid.UUID | None:
     return (await session.execute(select(Topup.wallet_id).where(Topup.id == topup_id))).scalar_one_or_none()
+
+
+async def topup_of_intent(session: AsyncSession, intent_id: str) -> tuple[uuid.UUID, uuid.UUID] | None:
+    """(wallet id, top-up id) of a bound PaymentIntent."""
+    stmt = select(Topup.wallet_id, Topup.id).where(Topup.stripe_payment_intent_id == intent_id)
+    row = (await session.execute(stmt)).one_or_none()
+    return (row[0], row[1]) if row is not None else None

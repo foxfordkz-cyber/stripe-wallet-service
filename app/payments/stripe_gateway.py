@@ -3,15 +3,23 @@ plus webhook signature verification on the raw request body."""
 
 import json
 import uuid
+from datetime import datetime
 from typing import Any
 
 import stripe
 
 from app.config import Settings
-from app.payments.gateway import IntentSnapshot, ProviderRejected, ProviderUnavailable
+from app.payments.gateway import (
+    IntentSnapshot,
+    ProviderRejected,
+    ProviderUnavailable,
+    ReversalSnapshot,
+    sends_refund_events,
+)
 
 # Only these answers are definitive statements about the request itself.
 _DEFINITIVE_STATUSES = frozenset({400, 402, 404})
+_PAGE = 100  # the maximum of the Stripe list endpoints
 
 
 def _translate(exc: stripe.StripeError) -> Exception:
@@ -64,6 +72,42 @@ class StripeGateway:
         except stripe.StripeError as exc:
             raise _translate(exc) from exc
         return IntentSnapshot.from_object(intent)
+
+    async def list_reversals(
+        self, *, intent_id: str | None = None, created_since: datetime | None = None
+    ) -> list[ReversalSnapshot]:
+        params: dict[str, Any] = {"limit": _PAGE}
+        if intent_id is not None:
+            params["payment_intent"] = intent_id
+        if created_since is not None:
+            params["created"] = {"gte": int(created_since.timestamp())}
+        found: list[ReversalSnapshot] = []
+        endpoints: tuple[Any, ...] = (self._client.v1.refunds, self._client.v1.disputes)
+        try:
+            for endpoint in endpoints:
+                page = await endpoint.list_async(params)
+                while True:
+                    found += [ReversalSnapshot.from_object(obj) for obj in page.data]
+                    if not page.has_more:
+                        break
+                    page = await endpoint.list_async({**params, "starting_after": page.data[-1].id})
+        except stripe.StripeError as exc:
+            raise _translate(exc) from exc
+        return found
+
+    async def endpoints_without_refunds(self) -> list[tuple[str, str | None]]:
+        """(ID, API version) of the enabled webhook endpoints that receive payments and whose version is too
+        old for refund events. None: the endpoint uses the default version of the account."""
+        try:
+            page = await self._client.v1.webhook_endpoints.list_async({"limit": _PAGE})
+        except stripe.StripeError as exc:
+            raise _translate(exc) from exc
+        return [
+            (endpoint.id, endpoint.api_version) for endpoint in page.data
+            if endpoint.status == "enabled"
+            and {"*", "payment_intent.succeeded"} & set(endpoint.enabled_events)
+            and not (endpoint.api_version and sends_refund_events(endpoint.api_version))
+        ]
 
     async def aclose(self) -> None:
         await self._http.close_async()

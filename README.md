@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/foxfordkz-cyber/stripe-wallet-service/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/foxfordkz-cyber/stripe-wallet-service/actions/workflows/ci.yml)
 
-A backend for a digital wallet in USD. A customer tops up the wallet by card through Stripe, pays for orders from the balance, and gets a full refund to the wallet when an order is cancelled. Every balance change is a row in an append-only ledger, written in the same PostgreSQL transaction as the change itself.
+A backend for a digital wallet in USD. A customer tops up the wallet by card through Stripe, pays for orders from the balance, and gets a full refund to the wallet when an order is cancelled. If the payment is later refunded or disputed at Stripe, the wallet gives the money back. Every balance change is a row in an append-only ledger, written in the same PostgreSQL transaction as the change itself.
 
 Python 3.12, FastAPI, SQLAlchemy 2 (async), PostgreSQL 17, Alembic, stripe-python.
 
@@ -15,7 +15,7 @@ You need Docker with Compose v2 and bash.
 ```bash
 git clone https://github.com/foxfordkz-cyber/stripe-wallet-service && cd stripe-wallet-service
 scripts/demo.sh          # $100 on the wallet, two orders of $80 paid at the same time
-scripts/demo.sh --full   # all 150 tests
+scripts/demo.sh --full   # all 217 tests
 ```
 
 The script starts PostgreSQL 17 and a test container, runs the migrations and the tests, and removes everything it created. It publishes no ports and does not read your `.env` or `DATABASE_URL`. The exit code is the one of pytest.
@@ -70,6 +70,10 @@ sequenceDiagram
 | A top-up is credited once, whatever webhooks are repeated or late | [`test_duplicates_new_event_id_reconcile_and_stale_failure_credit_once`](tests/test_webhooks.py), [`test_stale_events_after_success_change_nothing`](tests/test_webhooks.py) |
 | Only a signed event with the right amount, currency and PaymentIntent adds money | [`test_bad_signature_is_rejected_and_changes_nothing`](tests/test_webhooks.py), [`test_signed_but_mismatching_success_moves_no_money`](tests/test_webhooks.py) |
 | A lost webhook does not lose the payment: `reconcile` finds it | [`test_lost_success_webhook_is_closed_by_reconcile`](tests/test_reconcile.py), [`test_abandoned_topups_do_not_hide_a_lost_webhook`](tests/test_reconcile.py) |
+| A refund or dispute at Stripe reduces the wallet, a failed refund or a won dispute gives the money back | [`test_partial_refunds_add_up_to_the_whole_topup`](tests/test_reversals.py), [`test_dispute_takes_the_money_when_it_opens`](tests/test_reversals.py), [`test_refund_that_did_not_reach_the_customer_is_given_back`](tests/test_reversals.py) |
+| If that money is already spent, the rest is a debt and the wallet cannot pay until it is covered | [`test_debt_blocks_payments_until_new_money_covers_it`](tests/test_reversals.py), [`test_refund_during_a_payment`](tests/test_reversals.py) |
+| Repeated, late or reordered refund and dispute events end with the same balance | [`test_every_order_of_events_ends_in_the_same_place`](tests/test_reversals.py), [`test_repeated_refund_events_and_reconcile_take_once`](tests/test_reversals.py) |
+| `reconcile` also finds a lost refund or dispute | [`test_reconcile_finds_a_lost_refund_and_a_lost_win`](tests/test_reversals.py), [`test_cli_reconcile_applies_a_lost_refund`](tests/test_stripe_gateway.py) |
 | A lost answer from Stripe does not create a second PaymentIntent | [`test_client_retry_after_a_lost_create_response_gets_the_same_intent`](tests/test_topups.py) |
 | `client_secret` is returned only for a PaymentIntent that matches the top-up and is not paid | [`test_mismatched_create_intent_never_exposes_client_secret`](tests/test_topups.py), [`test_retry_of_a_mispaid_topup_never_returns_the_secret`](tests/test_webhooks.py) |
 | A top-up with a payment on record is not closed as `failed` | [`test_mispaid_unbound_topup_is_not_closed_as_failed`](tests/test_webhooks.py), [`test_cancel_waiting_behind_a_mispaid_event_does_not_close_the_topup`](tests/test_webhooks.py) |
@@ -78,7 +82,7 @@ sequenceDiagram
 | A customer cannot see or change another customer's orders and top-ups | [`test_another_customer_cannot_touch_my_orders_or_topups`](tests/test_security.py) |
 | A held wallet does not block another wallet | [`test_held_wallet_does_not_block_another_wallet`](tests/test_orders_race.py) |
 
-After every test the whole database is checked in one snapshot ([`invariants.py`](tests/support/invariants.py)): each balance equals the sum of its ledger entries, no balance is negative, the entries are numbered without gaps, and they match the order and top-up statuses.
+After every test the whole database is checked in one snapshot ([`invariants.py`](tests/support/invariants.py)): each balance minus debt equals the sum of its ledger entries, no balance is negative, the entries are numbered without gaps, and they match the orders, the top-ups, and the refunds and disputes at Stripe.
 
 [CI](.github/workflows/ci.yml) runs all tests on every pull request and every push to `main`, at three isolation levels: READ COMMITTED (the PostgreSQL default), REPEATABLE READ and SERIALIZABLE. For what each failure looks like to the client, see [docs/failure-modes.md](docs/failure-modes.md).
 
@@ -105,13 +109,13 @@ docker compose up -d db
 
 ## What is not covered
 
-- **Real Stripe.** The code uses the official library, but no automatic test talks to Stripe, and the mock covers only the part of PaymentIntents used here. Test mode only: a live PaymentIntent is treated as a mismatch.
-- **Refunds and disputes made at Stripe.** They do not reduce the wallet balance. Such events get `204` and are not stored.
+- **Real Stripe.** The code uses the official library, but no automatic test talks to Stripe, and the mock covers only the part of PaymentIntents, refunds and disputes used here. Test mode only: a live PaymentIntent is treated as a mismatch.
+- **What to do about a debt.** It blocks payments and is paid by the next money that comes in. Only a line in the log reports it. There is no write-off, an order that is paid but not delivered is not stopped, and the dispute fee of Stripe is not counted.
 - **Payments with a wrong amount.** They are recorded and logged as errors, but there is no alert and no command to credit or close them. A person has to look.
-- **No scheduler.** A lost webhook stays `pending` until `reconcile` runs, so it must be put on cron.
+- **No scheduler.** After a lost webhook a top-up stays `pending`, or a refund stays in the balance, until `reconcile` runs, so it must be put on cron. For refunds and disputes the command only reports; `--apply-reversals` applies them.
 - **The owner of the tables can bypass the ledger triggers.** They stop a wrong query, not an administrator. Production needs a separate database role.
 - **Stricter isolation levels need more retries.** The results stay correct, but with the default 3 attempts a burst on one wallet gives some clients `503`, and they have to repeat the request.
-- **No partial refunds, withdrawals, other currencies, metrics or rate limits.** Load was not measured.
+- **No partial refunds of an order, withdrawals, other currencies, metrics or rate limits.** Load was not measured.
 
 The full list with reasons: [docs/architecture.md, section 7](docs/architecture.md#7-assumptions-and-known-limits).
 
@@ -120,9 +124,9 @@ The full list with reasons: [docs/architecture.md, section 7](docs/architecture.
 | Path | What is there |
 | --- | --- |
 | [app/services/locking.py](app/services/locking.py) | The one lock order used by every write |
-| [app/services/orders.py](app/services/orders.py), [topups.py](app/services/topups.py), [ledger.py](app/services/ledger.py) | Order states, top-ups and Stripe results, ledger entries |
+| [app/services/orders.py](app/services/orders.py), [topups.py](app/services/topups.py), [reversals.py](app/services/reversals.py), [ledger.py](app/services/ledger.py) | Order states, top-ups and Stripe results, refunds and disputes at Stripe, ledger entries |
 | [app/db.py](app/db.py) | Transactions and their retries |
-| [stripe_mock/](stripe_mock) | The Stripe mock: signed webhooks, lost answers, declined cards |
+| [stripe_mock/](stripe_mock) | The Stripe mock: signed webhooks, lost answers, declined cards, refunds, disputes |
 | [docs/architecture.md](docs/architecture.md) | Design: tables, states, locks, API, decisions, limits |
 | [docs/testing.md](docs/testing.md) | How the race tests work, isolation levels, what each test file checks |
 | [docs/failure-modes.md](docs/failure-modes.md) | What can go wrong, what happens, which test shows it |

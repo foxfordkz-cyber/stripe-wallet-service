@@ -110,6 +110,30 @@ async def cancel_payment_intent(intent_id: str, request: Request) -> JSONRespons
         return _stripe_error(exc)
 
 
+def _list(kind: Literal["refund", "dispute"], request: Request) -> JSONResponse:
+    query = request.query_params
+    return JSONResponse(mock(request).list_objects(
+        kind, payment_intent=query.get("payment_intent"), created_gte=int(query.get("created[gte]", 0)),
+        limit=int(query.get("limit", 10)), starting_after=query.get("starting_after"),
+    ))
+
+
+@app.get("/v1/refunds")
+async def list_refunds(request: Request) -> JSONResponse:
+    return _list("refund", request)
+
+
+@app.get("/v1/disputes")
+async def list_disputes(request: Request) -> JSONResponse:
+    return _list("dispute", request)
+
+
+@app.get("/v1/webhook_endpoints")
+async def list_webhook_endpoints(request: Request) -> JSONResponse:
+    return JSONResponse({"object": "list", "url": "/v1/webhook_endpoints", "has_more": False,
+                         "data": mock(request).webhook_endpoints})
+
+
 # --- control ------------------------------------------------------------------------------
 
 
@@ -135,6 +159,24 @@ class RedeliverBody(BaseModel):
     new_id: bool = False
 
 
+class RefundBody(BaseModel):
+    amount: int | None = None  # the rest of the payment
+    status: Literal["pending", "succeeded"] = "succeeded"
+
+
+class RefundStatus(BaseModel):
+    status: Literal["succeeded", "failed", "canceled"]
+
+
+class DisputeBody(BaseModel):
+    amount: int | None = None  # the whole payment
+    status: Literal["warning_needs_response", "needs_response"] = "needs_response"
+
+
+class DisputeStatus(BaseModel):
+    status: Literal["warning_closed", "needs_response", "under_review", "won", "lost"]
+
+
 @app.post("/control/payment_intents/{intent_id}/confirm")
 async def control_confirm(intent_id: str, body: ConfirmBody, request: Request) -> JSONResponse:
     try:
@@ -147,6 +189,38 @@ async def control_confirm(intent_id: str, body: ConfirmBody, request: Request) -
 async def control_finish(intent_id: str, body: FinishBody, request: Request) -> JSONResponse:
     try:
         return JSONResponse(mock(request).finish_processing(intent_id, body.outcome))
+    except MockError as exc:
+        return _stripe_error(exc)
+
+
+@app.post("/control/payment_intents/{intent_id}/refund")
+async def control_refund(intent_id: str, body: RefundBody, request: Request) -> JSONResponse:
+    try:
+        return JSONResponse(mock(request).refund(intent_id, body.amount, body.status))
+    except MockError as exc:
+        return _stripe_error(exc)
+
+
+@app.post("/control/refunds/{refund_id}")
+async def control_refund_status(refund_id: str, body: RefundStatus, request: Request) -> JSONResponse:
+    try:
+        return JSONResponse(mock(request).update_refund(refund_id, body.status))
+    except MockError as exc:
+        return _stripe_error(exc)
+
+
+@app.post("/control/payment_intents/{intent_id}/dispute")
+async def control_dispute(intent_id: str, body: DisputeBody, request: Request) -> JSONResponse:
+    try:
+        return JSONResponse(mock(request).dispute(intent_id, body.amount, body.status))
+    except MockError as exc:
+        return _stripe_error(exc)
+
+
+@app.post("/control/disputes/{dispute_id}")
+async def control_dispute_status(dispute_id: str, body: DisputeStatus, request: Request) -> JSONResponse:
+    try:
+        return JSONResponse(mock(request).update_dispute(dispute_id, body.status))
     except MockError as exc:
         return _stripe_error(exc)
 
@@ -166,11 +240,14 @@ async def control_faults(body: FaultBody, request: Request) -> dict[str, Any]:
 
 @app.get("/control/events")
 async def control_events(request: Request, intent_id: str | None = None) -> list[dict[str, Any]]:
-    events = mock(request).events.values()
+    def intent_of(event: dict[str, Any]) -> str:
+        obj = event["data"]["object"]
+        return obj["id"] if obj["object"] == "payment_intent" else obj["payment_intent"]
+
     return [
-        {"id": e["id"], "type": e["type"], "intent_id": e["data"]["object"]["id"], "delivered": e["delivered"]}
-        for e in events
-        if intent_id is None or e["data"]["object"]["id"] == intent_id
+        {"id": e["id"], "type": e["type"], "intent_id": intent_of(e), "delivered": e["delivered"]}
+        for e in mock(request).events.values()
+        if intent_id is None or intent_of(e) == intent_id
     ]
 
 

@@ -71,11 +71,8 @@ jobs:
           persist-credentials: false
       - run: git ls-files --eol scripts
       - name: Check it in one command
-        run: |
-          sed -i 's/\r$//' scripts/demo.sh  # Git Bash ignores CR in the script itself, bash on Linux does not
-          scripts/demo.sh
+        run: scripts/demo.sh
       - name: Run the service
-        if: always()
         run: |
           docker compose --profile mock up -d --build
           python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"

@@ -66,10 +66,12 @@ The mock can also break things on purpose:
 | `POST /control/faults {"fail_next_create": "lose_response"}` | The next create works but its answer is lost. Also `"unavailable"` and `"reject"` |
 | `POST /control/payment_intents/{pi}/confirm` with `"outcome": "decline"` or `"processing"` | The card is declined, or the payment stays in progress |
 | `POST /control/payment_intents/{pi}/finish_processing` | Ends a payment in progress |
+| `POST /control/payment_intents/{pi}/refund {"amount": 3000}` | Refunds a payment, here partly. With `"status": "pending"` it can be ended later by `POST /control/refunds/{re} {"status": "succeeded"}`, `"failed"` or `"canceled"` |
+| `POST /control/payment_intents/{pi}/dispute {}` | Opens a dispute of the full payment. `POST /control/disputes/{du} {"status": "won"}` or `"lost"` ends it |
 | `GET /control/events` | All events and whether they were delivered |
 | `POST /control/events/{id}/redeliver {"new_id": true}` | Sends an event again, here under a new ID |
 
-A lost webhook is repaired by `POST /internal/topups/{id}/reconcile` with `Authorization: Bearer <SERVICE_TOKEN>`.
+A lost webhook, also of a refund or dispute, is repaired by `POST /internal/topups/{id}/reconcile` with `Authorization: Bearer <SERVICE_TOKEN>`.
 
 ## Real Stripe test keys
 
@@ -78,7 +80,7 @@ This way uses the same gateway code ([app/payments/stripe_gateway.py](../app/pay
 1. Install the [Stripe CLI](https://docs.stripe.com/stripe-cli) and run `stripe login`.
 2. Forward the webhooks and copy the `whsec_...` that it prints:
    ```bash
-   stripe listen --forward-to 127.0.0.1:8000/webhooks/stripe --events payment_intent.created,payment_intent.processing,payment_intent.succeeded,payment_intent.payment_failed,payment_intent.canceled
+   stripe listen --forward-to 127.0.0.1:8000/webhooks/stripe --events payment_intent.created,payment_intent.processing,payment_intent.succeeded,payment_intent.payment_failed,payment_intent.canceled,refund.created,refund.updated,refund.failed,charge.dispute.created,charge.dispute.updated,charge.dispute.closed,charge.dispute.funds_withdrawn,charge.dispute.funds_reinstated
    ```
 3. Copy `.env.example` to `.env` and set:
    ```ini
@@ -125,11 +127,16 @@ The code has no defaults for `DATABASE_URL`, `STRIPE_API_KEY`, `STRIPE_WEBHOOK_S
 ## Daily work
 
 - **Migrations.** The `migrate` service runs `alembic upgrade head` before `api` starts. For a new migration run `alembic revision -m "..."` (the template is `migrations/script.py.mako`), then `alembic check` must say "No new upgrade operations detected".
-- **Reconcile.** `docker compose exec api python -m app.cli reconcile --older-than 15m` goes through all `pending` top-ups older than the limit and prints `topup_id status` for each. The exit code is 1 if Stripe was not available. Put it on cron: there is no scheduler in the service.
+- **Reconcile.** `docker compose exec api python -m app.cli reconcile --older-than 15m` goes through all `pending` top-ups older than the limit and prints `topup_id status` for each. Then it reads the refunds and disputes created at Stripe in the last 120 days (`--reversals-within 120d`) and prints those that changed something or did not fit; `unknown` is a payment that is not a top-up. The exit code is 1 if Stripe was not available. Put it on cron: there is no scheduler in the service.
 - **What to look at when something is wrong.** `stripe_events` with `outcome = 'mismatch'`, `topups` that are `pending` for longer than the reconcile limit, `failure_code` of top-ups, and the `WARNING` and `ERROR` lines of the `wallet.topups` logger. Secrets, tokens and card data are not written to the logs.
 - **Find a payment that was not credited.** `intent_id` is the PaymentIntent at Stripe:
   ```sql
   SELECT created_at, topup_id, intent_id, event_type, detail
   FROM stripe_events WHERE outcome = 'mismatch' ORDER BY created_at DESC;
+  ```
+- **Refunds, disputes and debts.** Every refund and dispute of a top-up with its state, and the wallets that owe money:
+  ```sql
+  SELECT id, kind, state, amount_cents, taken_cents, topup_id FROM topup_reversals ORDER BY updated_at DESC;
+  SELECT owner_id, debt_cents FROM wallets WHERE debt_cents > 0 ORDER BY debt_cents DESC;
   ```
 - **`503` answers.** `provider_unavailable` means that Stripe did not answer. `database_busy` means a lock timeout or no retries left. In both cases the client repeats the request with the same `Idempotency-Key`.

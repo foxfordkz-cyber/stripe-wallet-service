@@ -11,8 +11,8 @@ It waits for a `pg_isready` health check, runs `alembic upgrade head` and `alemb
 | Command | What it runs |
 | --- | --- |
 | `scripts/demo.sh` | $100 against two orders of $80: 3 tests |
-| `scripts/demo.sh --full` | All 150 tests at READ COMMITTED |
-| `scripts/demo.sh --isolation "repeatable read"` | All 150 tests at another isolation level (also `serializable`) |
+| `scripts/demo.sh --full` | All 201 tests at READ COMMITTED |
+| `scripts/demo.sh --isolation "repeatable read"` | All 201 tests at another isolation level (also `serializable`) |
 | `scripts/demo.sh -- ARGS` | pytest with your arguments |
 
 [CI](../.github/workflows/ci.yml) runs `ruff check .`, the first two commands, and the third one for both levels. It runs on every pull request and on every push to `main`.
@@ -36,9 +36,10 @@ docker compose up -d db     # only PostgreSQL is needed
 
 [`tests/conftest.py`](../tests/conftest.py) and [`tests/support/invariants.py`](../tests/support/invariants.py) check the whole database in one REPEATABLE READ snapshot:
 
-- `balance_cents = SUM(delta_cents)` and no negative balance, for every wallet;
+- `balance_cents - debt_cents = SUM(delta_cents)`, neither is negative and one is zero, for every wallet, and only a `reversal` pushes the sum below zero;
 - the entries are numbered `1..last_seq` without gaps;
 - a `succeeded` top-up has exactly one credit of its amount, a `pending` or `failed` one has none, and every entry belongs to its own wallet;
+- `reversed_cents` of a top-up is the sum of its open and lost refunds and disputes, at most its amount, and every refund and dispute has taken what its ledger entries say;
 - the entries and the version of every order match its status: `created` has none, `paid` and `fulfilled` have one `debit`, `cancelled` has a `debit` and then a `refund`, and the amounts equal the price;
 - every stored command result points at an entry of the right kind;
 - no transaction was re-run because of a deadlock or a lock timeout, and at READ COMMITTED also not because of a serialization failure. A re-run fails the test even if it helped.
@@ -93,9 +94,11 @@ Not tested: at SERIALIZABLE PostgreSQL may also cancel one of the short reads wi
 | [test_topups.py](../tests/test_topups.py) | 23 | The secret comes only after binding, amounts are checked without rounding, a closed page and three top-ups, a declined card and a second card, `processing`, Stripe unavailable and a final refusal, cancel of an unbound top-up, no secret for a PaymentIntent that does not match, cancel against a confirmation, pages and ownership |
 | [test_webhooks.py](../tests/test_webhooks.py) | 29 | A wrong, foreign, old or missing signature gives `400` and changes nothing. Repeats, a new event ID, a parallel reconcile and an old `payment_failed` give one credit. Late events. Signed events that do not match (amount, `amount_received`, currency, `livemode`, another PaymentIntent) move no money. A mispaid top-up is not closed as `failed`, and its retry returns no secret. `payment_intent.created` restores the binding |
 | [test_reconcile.py](../tests/test_reconcile.py) | 11 | A lost webhook, `processing` without webhooks, a lost create answer (repeat with the same Stripe key), the 24-hour window (`provider_unbound` without a second create), the batch run of the CLI, also with many abandoned top-ups and with Stripe down |
+| [test_reversals.py](../tests/test_reversals.py) | 46 | Refunds and disputes made at Stripe: every rule of [architecture.md, section 4](architecture.md#refunds-and-disputes-made-at-stripe), the debt, all 24 orders of four events in two scenarios, repeats, a refund against a payment in both orders and in 10 free races, a refund against a dispute, lost events, events that do not fit, a crash before the commit, the constraints of the database |
+| [test_stripe_gateway.py](../tests/test_stripe_gateway.py) | 4 | stripe-python against the HTTP mock on a local port: lists of refunds and disputes page by page, no answer from Stripe, the control routes, the `reconcile` command |
 | [test_ledger_immutability.py](../tests/test_ledger_immutability.py) | 11 | Triggers refuse `UPDATE`, `DELETE` and `TRUNCATE`, and how the table owner can bypass them. The database refuses a second credit and a negative balance. A crash after the ledger insert and before the commit (in a payment and in a webhook) leaves no trace, and a retry applies the effect once |
-| [test_migrations.py](../tests/test_migrations.py) | 1 | Migration `0002` on a database with entries: up, down, up again and down to an empty schema. The rows do not change |
+| [test_migrations.py](../tests/test_migrations.py) | 2 | Migration `0002` on a database with entries: up, down, up again and down to an empty schema. Migration `0003` the same way; its downgrade is refused if the ledger already has a refund. The rows do not change |
 | [test_security.py](../tests/test_security.py) | 38 | Wallets are separated (foreign orders and top-ups are `404`, a foreign cursor is empty), signatures cover the raw bytes, `/internal/*` needs the exact service token, `/control/*` is not in the API, no start with empty or placeholder secrets and real Stripe, no secrets in logs and error bodies, `no-store`, broken cursors give `422`, amount limits |
 | [test_db_safety.py](../tests/test_db_safety.py) | 12 | The guard of the test database accepts only a disposable `*_test` on a local or named host, and refuses `wallet`, `postgres`, names with quotes, remote hosts, other databases than PostgreSQL and the address from `DATABASE_URL` |
 
-The number of tests over time, from `pytest --collect-only -q` on each commit: 71 at `ce32a18`, 110 at `c5b6616` and `9a8dbb4`, 122 after pull request #1 (`82db4fa`), 142 after #6 (`754bed2`), 150 now. Older versions of the README also said 109; that number was one too low.
+The number of tests over time, from `pytest --collect-only -q` on each commit: 71 at `ce32a18`, 110 at `c5b6616` and `9a8dbb4`, 122 after pull request #1 (`82db4fa`), 142 after #6 (`754bed2`), 150 after #7 (`5fe4a0f`), 201 now. Older versions of the README also said 109; that number was one too low.

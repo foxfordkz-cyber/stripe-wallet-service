@@ -133,6 +133,7 @@ async def test_refunds_and_disputes_take_at_most_the_topup(stack: Stack, custome
     """The bank disputes the full payment, and more, although a part was refunded before."""
     topup_id, intent_id = await paid_topup(stack, customer)
     stack.stripe.refund(intent_id, 3_000)
+    await stack.stripe.drain()  # otherwise the two webhooks race, and the dispute may take everything first
     dispute = stack.stripe.dispute(intent_id, 12_000)
     await stack.stripe.drain()
     assert await money(customer) == (0, 0)

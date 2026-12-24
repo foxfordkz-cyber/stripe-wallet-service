@@ -148,6 +148,33 @@ Customer routes work only with resources of the owner. No authentication gives `
 
 **The local mock.** The mock can create a PaymentIntent with an idempotency key, read, confirm and cancel it. Its control routes can hold a payment in `processing`, finish it, decline a card, create a PaymentIntent and lose the answer, and suppress, delay or repeat a signed webhook with the same or another `event_id`. The mock signs events with its secret by the algorithm of Stripe. The service checks the signature and credits the money in the usual way. The logic is one module: in Compose it runs as a separate HTTP service in the `mock` profile, in the tests it is connected to the application directly. The control routes are not part of the API of the service, and Compose publishes the mock on `127.0.0.1` only.
 
+### Refunds and disputes made at Stripe
+
+Money can leave a finished top-up without the wallet service: somebody refunds the payment in the Stripe Dashboard, or the customer disputes it at the bank. The wallet then has to take the credit back. These are the rules; the code is in [app/services/reversals.py](../app/services/reversals.py).
+
+**What is stored.** Every refund and every dispute of a top-up is one row in `topup_reversals` under its Stripe ID, with its amount and one of four states. A state is a step on a ladder and only goes up:
+
+| State | [Refund](https://docs.stripe.com/api/refunds/object) status | [Dispute](https://docs.stripe.com/api/disputes/object) status | The amount is taken from the wallet |
+| --- | --- | --- | --- |
+| 1. `watching` | | `warning_needs_response`, `warning_under_review`, `warning_closed`: an [inquiry](https://docs.stripe.com/disputes/how-disputes-work), Stripe has not withdrawn anything | No |
+| 2. `pending` | `pending`, `requires_action` | `needs_response`, `under_review`, `appeal_needs_response`, `appeal_under_review` | Yes |
+| 3. `taken` | `succeeded` | `lost` | Yes |
+| 4. `returned` | `failed`, `canceled` | `won` | No, it is given back |
+
+**Rules**
+
+1. **Partial or full refund.** The wallet loses the refunded amount. Several partial refunds add up.
+2. **Dispute opened.** The wallet loses the disputed amount at once, because Stripe withdraws it from the account [when the dispute opens](https://docs.stripe.com/disputes/how-disputes-work), not when it ends. The fee of Stripe is not charged to the customer.
+3. **Dispute lost.** Nothing more happens, the money is already taken. **Dispute won,** also late after a loss, or a **refund that failed:** the amount goes back to the wallet.
+4. **Never more than the top-up.** All refunds and disputes of one top-up together take at most its amount. A dispute of the full payment after a partial refund takes only the rest.
+5. **The money is already spent.** The balance goes to zero and the missing part becomes `debt_cents` of the wallet. While there is a debt the balance is zero, and `pay` answers `409 wallet_in_debt`. Money that comes in (a top-up, a cancelled order, a won dispute) pays the debt first, the rest is balance. Paid and delivered orders do not change.
+6. **The same event twice, or a second event about the same step.** The event ID is stored as for a top-up, and a state that is already reached moves nothing.
+7. **Late or in the wrong order.** Stripe [does not promise an order](https://docs.stripe.com/webhooks#event-ordering). The state only goes up, so an old `refund.created` after `refund.failed` changes nothing. The amount that has to be taken is always computed from all rows of the top-up, not from the event, so any order gives the same result. A refund that arrives before the success of the payment is stored and waits: when the top-up is credited, the same transaction takes the money back.
+8. **A lost event.** `reconcile` asks Stripe for refunds and disputes and applies them with the same function.
+9. **An event that does not fit** (unknown PaymentIntent, another currency, `livemode`, a top-up that was never paid, another amount for the same step, a status that is not in the table) is stored as `mismatch`, logged as an error and moves no money.
+
+**Why a debt and not a negative balance.** `CHECK (balance_cents >= 0)` is the last defence against spending the same money twice. If a balance could be negative after a dispute, a bug in `pay` would look like a normal dispute. A separate debt keeps the check, and clients that show or compare `balance_cents` stay right. The other ways are worse: to refuse the event would make the ledger differ from the bank, to take only what is left would hide the loss, and to cancel orders would choose for the customer and cannot undo a delivery. The ledger does not split the amount: one entry has the full sum, and `balance_cents - debt_cents` is the sum of all entries.
+
 ## 5. Integration tests
 
 **Test stand.** pytest with `httpx.AsyncClient` over the ASGI application in the same process, a real PostgreSQL, Alembic migrations from an empty database and the Stripe mock. The application is in the process because the tests need synchronisation points inside transactions. Every test has its own customer and data. The starting balance comes from completed top-ups, and fixtures are committed before the race starts. Every task has its own connection and `AsyncSession`, and the check of the result uses one more connection. One shared transaction with a rollback for all requests would hide the concurrency.

@@ -131,8 +131,8 @@ async def test_cli_reconcile_only_reports_refunds_and_disputes_until_it_may_appl
     printed = capsys.readouterr()
     # The two add up to one debt, as they do when they are applied.
     assert sorted(printed.out.splitlines()) == sorted([
-        f"{refund['id']} would_apply refund=4000 wallet={customer.wallet_id} balance=0 debt=2000",
-        f"{dispute['id']} would_apply dispute=3000 wallet={customer.wallet_id} balance=0 debt=5000",
+        f"{refund['id']} would_apply refund=4000 topup={topup_id} wallet={customer.wallet_id} balance=0 debt=2000",
+        f"{dispute['id']} would_apply dispute=3000 topup={topup_id} wallet={customer.wallet_id} balance=0 debt=5000",
         f"{foreign['id']} unknown refund=500",
     ])
     assert "--apply-reversals" in printed.err

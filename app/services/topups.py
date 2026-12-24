@@ -22,11 +22,13 @@ from app.db import Database
 from app.errors import IdempotencyConflict, NotFound, ProviderUnavailableError
 from app.models import StripeEvent, Topup, Wallet
 from app.payments.gateway import (
+    REFUND_EVENTS_SINCE,
     IntentSnapshot,
     PaymentGateway,
     ProviderRejected,
     ProviderUnavailable,
     ReversalSnapshot,
+    sends_refund_events,
 )
 from app.services.ledger import append_entry
 from app.services.locking import (
@@ -53,7 +55,8 @@ HANDLED_EVENTS = frozenset(
     }
 )
 # Each carries the whole refund or dispute, so any of them can replace a lost one. `charge.refunded` and
-# `charge.refund.updated` report the same refunds in an older form and are not needed.
+# `charge.refund.updated` report the same refunds in an older form. They are not needed if the API version of
+# the endpoint is at least REFUND_EVENTS_SINCE; an older one sends no `refund.*` for a card payment.
 REVERSAL_EVENTS = frozenset(
     {
         "refund.created",
@@ -75,6 +78,22 @@ Transition = Callable[[AsyncSession, Wallet, Topup], Awaitable[tuple[str, str | 
 class EventRef:
     id: str
     type: str
+
+
+@dataclass(frozen=True)
+class ReversalPreview:
+    """What applying a refund or dispute would do, and the wallet after it."""
+
+    reversal: ReversalSnapshot
+    outcome: str
+    topup_id: uuid.UUID | None = None
+    wallet_id: uuid.UUID | None = None
+    balance_cents: int = 0
+    debt_cents: int = 0
+
+
+class _Undo(Exception):
+    """Ends a transaction that must not be committed."""
 
 
 def _uuid(value: Any) -> uuid.UUID | None:
@@ -189,23 +208,66 @@ class TopupService:
         return topup
 
     async def reconcile_reversals(self, created_within: timedelta) -> list[tuple[str, str]]:
-        """Apply every refund and dispute created at Stripe within `created_within`. It reads the lists
-        of the account, one request for 100 objects, instead of asking for each paid top-up.
+        """Apply every refund and dispute created at Stripe within `created_within`.
         Returns (Stripe ID, outcome); `unknown` is a payment that is not a top-up."""
-        try:
-            found = await self.gateway.list_reversals(created_since=utcnow() - created_within)
-        except (ProviderUnavailable, ProviderRejected) as exc:
-            log.warning("refunds and disputes not readable: %s", exc)
-            raise ProviderUnavailableError() from exc
         results: list[tuple[str, str]] = []
-        for reversal in found:
-            async with self.db.sessionmaker() as session:  # routing only, no locks
-                target = await topup_of_intent(session, reversal.intent_id)
+        for reversal, target in await self._recent_reversals(created_within):
             outcome = "unknown"
             if target is not None:
                 _, outcome = await self.apply_reversal(*target, reversal)
             results.append((reversal.id, outcome))
         return results
+
+    async def preview_reversals(self, created_within: timedelta) -> list[ReversalPreview]:
+        """What `reconcile_reversals` would do now. It runs the same code and rolls it back. One transaction
+        for each wallet, because refunds of several top-ups add up to one debt; the wallet lock comes first
+        as everywhere, so holding several top-ups of this wallet cannot make a waiting cycle."""
+        previews: list[ReversalPreview] = []
+        by_wallet: dict[uuid.UUID, list[tuple[uuid.UUID, ReversalSnapshot]]] = {}
+        for reversal, target in await self._recent_reversals(created_within):
+            if target is None:
+                previews.append(ReversalPreview(reversal, "unknown"))
+            else:
+                by_wallet.setdefault(target[0], []).append((target[1], reversal))
+        for wallet_id, found in by_wallet.items():
+            previews += await self._preview_wallet(wallet_id, found)
+        return previews
+
+    async def _preview_wallet(
+        self, wallet_id: uuid.UUID, found: list[tuple[uuid.UUID, ReversalSnapshot]]
+    ) -> list[ReversalPreview]:
+        previews: list[ReversalPreview] = []
+
+        async def tx(session: AsyncSession) -> None:
+            previews.clear()  # a re-run starts again
+            wallet = await lock_wallet(session, operation="reversal_preview", wallet_id=wallet_id)
+            for topup_id, reversal in found:
+                topup = await lock_topup(session, wallet_id, topup_id)
+                outcome, _ = await record_reversal(session, wallet, topup, reversal, current=True)
+                await session.flush()  # the next one reads the rows again
+                previews.append(ReversalPreview(
+                    reversal, outcome, topup_id, wallet_id, wallet.balance_cents, wallet.debt_cents
+                ))
+            raise _Undo
+
+        try:
+            await self.db.run_transaction(tx)
+        except _Undo:
+            pass
+        return previews
+
+    async def _recent_reversals(
+        self, created_within: timedelta
+    ) -> list[tuple[ReversalSnapshot, tuple[uuid.UUID, uuid.UUID] | None]]:
+        """Refunds and disputes with their (wallet ID, top-up ID). It reads the lists of the account, one
+        request for 100 objects, instead of asking for each paid top-up."""
+        try:
+            found = await self.gateway.list_reversals(created_since=utcnow() - created_within)
+        except (ProviderUnavailable, ProviderRejected) as exc:
+            log.warning("refunds and disputes not readable: %s", exc)
+            raise ProviderUnavailableError() from exc
+        async with self.db.sessionmaker() as session:  # routing only, no locks
+            return [(reversal, await topup_of_intent(session, reversal.intent_id)) for reversal in found]
 
     async def reconcile_pending(self, older_than: timedelta, batch: int = 100) -> list[tuple[uuid.UUID, str]]:
         """Check every pending top-up older than `older_than`, oldest first, in pages of `batch`.
@@ -309,6 +371,10 @@ class TopupService:
         event_type = event.get("type")
         if event_type not in HANDLED_EVENTS and event_type not in REVERSAL_EVENTS:
             return "unhandled"
+        version = event.get("api_version")
+        if version and not sends_refund_events(str(version)):
+            log.error("event_id=%s has the API version %s: Stripe sends no refund.* events for card payments before %s, "
+                      "so refunds are found only by reconcile", event.get("id"), version, REFUND_EVENTS_SINCE)
         ref = EventRef(id=str(event.get("id", "")), type=event_type)
         obj = (event.get("data") or {}).get("object") or {}
         if event_type in REVERSAL_EVENTS:
@@ -374,7 +440,7 @@ class TopupService:
         self, wallet_id: uuid.UUID, topup_id: uuid.UUID, reversal: ReversalSnapshot, event: EventRef | None = None
     ) -> tuple[Topup, str]:
         async def transition(session: AsyncSession, wallet: Wallet, topup: Topup) -> tuple[str, str | None]:
-            return await record_reversal(session, wallet, topup, reversal)
+            return await record_reversal(session, wallet, topup, reversal, current=event is None)
 
         return await self._apply("topup_reversal", wallet_id, topup_id, reversal.intent_id, transition, event)
 
@@ -387,7 +453,11 @@ class TopupService:
             topup = await lock_topup(session, wallet_id, topup_id)
             if event is not None and await session.get(StripeEvent, event.id) is not None:
                 return topup, "duplicate"
+            debt = wallet.debt_cents
             outcome, detail = await transition(session, wallet, topup)
+            if wallet.debt_cents > debt:
+                log.warning("wallet in debt wallet_id=%s debt_cents=%s after refunds and disputes of topup_id=%s",
+                            wallet.id, wallet.debt_cents, topup.id)
             if event is not None:
                 session.add(
                     StripeEvent(event_id=event.id, event_type=event.type, intent_id=intent_id, topup_id=topup.id,

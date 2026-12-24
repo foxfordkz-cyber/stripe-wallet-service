@@ -6,8 +6,6 @@ repeated, late and reordered events end in the same place. Must be called with t
 top-up locked.
 """
 
-import logging
-
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import REVERSAL_STATES, Topup, TopupReversal, Wallet
@@ -15,8 +13,6 @@ from app.payments.gateway import ReversalSnapshot
 from app.services.ledger import append_entry
 from app.services.locking import lock_reversals
 from app.services.pages import utcnow
-
-log = logging.getLogger("wallet.reversals")
 
 # `prevented` is left out on purpose: Stripe does not document where the money of such a dispute is.
 # It ends as a mismatch, like every status that Stripe may add later.
@@ -43,9 +39,11 @@ STATE_BY_STATUS = {
 
 
 async def record_reversal(
-    session: AsyncSession, wallet: Wallet, topup: Topup, reversal: ReversalSnapshot
+    session: AsyncSession, wallet: Wallet, topup: Topup, reversal: ReversalSnapshot, *, current: bool = False
 ) -> tuple[str, str]:
-    """Store the refund or dispute and move the money. Returns (outcome, detail)."""
+    """Store the refund or dispute and move the money. Returns (outcome, detail).
+
+    `current`: the state was just read from Stripe. The state in an event can be late."""
     seen = f"{reversal.kind} {reversal.id} {reversal.status} {reversal.amount} {reversal.currency}"
     state = STATE_BY_STATUS[reversal.kind].get(reversal.status)
     if state is None:
@@ -72,8 +70,14 @@ async def record_reversal(
         step = REVERSAL_STATES.index(state) - REVERSAL_STATES.index(row.state)
         if step == 0 and reversal.amount != row.amount_cents:
             return "mismatch", f"{seen}: recorded with {row.amount_cents}"
+        if step < 0 and current and row.state == "returned":
+            # For example a dispute that is lost after it was won. The money is not taken a second time
+            # without a person: the read may also be older than an event that arrived in the meantime.
+            return "mismatch", f"{seen}: recorded as returned, the wallet has the money"
         if step <= 0:
-            return "ignored", seen
+            # Nothing new, but the money can still be missing: an older version of the service credits a
+            # top-up without looking at its refunds.
+            return ("applied" if await settle(session, wallet, topup, rows) else "ignored"), seen
         row.state, row.amount_cents, row.updated_at = state, reversal.amount, now
     # Always change the top-up row, also when no money moves. Above READ COMMITTED a transaction that
     # waited for our locks keeps its older snapshot and would credit the top-up without seeing this
@@ -83,11 +87,11 @@ async def record_reversal(
     return "applied", seen
 
 
-async def settle(session: AsyncSession, wallet: Wallet, topup: Topup, rows: list[TopupReversal]) -> None:
+async def settle(session: AsyncSession, wallet: Wallet, topup: Topup, rows: list[TopupReversal]) -> bool:
     """Bring the ledger in line with the rows: together they take at most the amount of the top-up,
-    older rows first. A top-up that is not credited yet has nothing to take."""
+    older rows first. A top-up that is not credited yet has nothing to take. True if money moved."""
     if topup.status != "succeeded":
-        return
+        return False
     left = topup.amount_cents
     changes: list[tuple[int, str]] = []
     for row in rows:
@@ -103,6 +107,4 @@ async def settle(session: AsyncSession, wallet: Wallet, topup: Topup, rows: list
             session, wallet, kind="reversal" if delta < 0 else "reversal_return", delta_cents=delta,
             topup_id=topup.id, reversal_id=reversal_id,
         )
-    if changes and wallet.debt_cents > 0:
-        log.warning("wallet in debt wallet_id=%s debt_cents=%s after refunds and disputes of topup_id=%s",
-                    wallet.id, wallet.debt_cents, topup.id)
+    return bool(changes)

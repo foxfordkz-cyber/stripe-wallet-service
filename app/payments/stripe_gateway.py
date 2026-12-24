@@ -9,7 +9,13 @@ from typing import Any
 import stripe
 
 from app.config import Settings
-from app.payments.gateway import IntentSnapshot, ProviderRejected, ProviderUnavailable, ReversalSnapshot
+from app.payments.gateway import (
+    IntentSnapshot,
+    ProviderRejected,
+    ProviderUnavailable,
+    ReversalSnapshot,
+    sends_refund_events,
+)
 
 # Only these answers are definitive statements about the request itself.
 _DEFINITIVE_STATUSES = frozenset({400, 402, 404})
@@ -88,6 +94,20 @@ class StripeGateway:
         except stripe.StripeError as exc:
             raise _translate(exc) from exc
         return found
+
+    async def endpoints_without_refunds(self) -> list[tuple[str, str | None]]:
+        """(ID, API version) of the enabled webhook endpoints that receive payments and whose version is too
+        old for refund events. None: the endpoint uses the default version of the account."""
+        try:
+            page = await self._client.v1.webhook_endpoints.list_async({"limit": _PAGE})
+        except stripe.StripeError as exc:
+            raise _translate(exc) from exc
+        return [
+            (endpoint.id, endpoint.api_version) for endpoint in page.data
+            if endpoint.status == "enabled"
+            and {"*", "payment_intent.succeeded"} & set(endpoint.enabled_events)
+            and not (endpoint.api_version and sends_refund_events(endpoint.api_version))
+        ]
 
     async def aclose(self) -> None:
         await self._http.close_async()

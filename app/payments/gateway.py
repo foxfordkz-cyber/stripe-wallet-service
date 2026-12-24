@@ -16,6 +16,14 @@ from typing import Any, Protocol
 # PaymentIntent statuses in which the customer can still confirm with the client secret.
 CONFIRMABLE_STATUSES = frozenset({"requires_payment_method", "requires_confirmation", "requires_action"})
 
+# Events of an older API version do not include `refund.*` for card payments:
+# https://docs.stripe.com/changelog/acacia/2024-10-28/refund-webhook-update
+REFUND_EVENTS_SINCE = "2024-10-28.acacia"
+
+
+def sends_refund_events(api_version: str) -> bool:
+    return api_version[:10] >= REFUND_EVENTS_SINCE[:10]  # a version starts with its date
+
 
 @dataclass(frozen=True)
 class IntentSnapshot:

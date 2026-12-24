@@ -1,7 +1,7 @@
 """The rules for refunds and disputes without a database: plain rows and a session that only remembers.
 
-They repeat the main cases of test_reversals.py in less than a second, and each one fails for one
-mistake in the service code. The real locks and races are in test_reversals.py.
+They repeat the main cases of test_reversals.py, and each one fails for one mistake in the service
+code. The real locks and races are in test_reversals.py.
 """
 
 import uuid
@@ -93,6 +93,17 @@ async def test_refund_before_the_success_is_taken_with_the_credit() -> None:
     service = TopupService(None, None, None)  # type: ignore[arg-type]  # only the transition is used
     assert await service._transition(session, wallet, topup, paid, None) == ("applied", None)
     assert session.entries == [("topup", 10_000), ("reversal", -4_000)]
+    assert (wallet.balance_cents, topup.reversed_cents) == (6_000, 4_000)
+
+
+async def test_missing_money_of_a_known_refund_is_taken_later() -> None:
+    session, wallet, topup = rows(balance=0, status="pending")
+    await record_reversal(session, wallet, topup, refund("succeeded", 4_000))
+    # An older version of the service credits the top-up and does not know the row of the refund.
+    wallet.balance_cents, topup.status = 10_000, "succeeded"
+    assert (await record_reversal(session, wallet, topup, refund("succeeded", 4_000)))[0] == "applied"
+    assert (await record_reversal(session, wallet, topup, refund("succeeded", 4_000)))[0] == "ignored"
+    assert session.entries == [("reversal", -4_000)]
     assert (wallet.balance_cents, topup.reversed_cents) == (6_000, 4_000)
 
 

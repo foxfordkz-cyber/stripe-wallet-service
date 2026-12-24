@@ -399,6 +399,55 @@ async def test_sweep_applies_lost_refunds_of_the_account(stack: Stack, customer:
     assert await money(customer) == (6_000, 0)
 
 
+async def test_reconcile_takes_the_money_that_an_older_version_missed(stack: Stack, customer: Customer) -> None:
+    """The refund is stored, but the credit was made by a version that does not look at refunds."""
+    topup_id, intent_id = await paid_topup(stack, customer)
+    stack.stripe.webhook_mode = "suppress"
+    refund = stack.stripe.refund(intent_id, 3_000)
+    async with stack.engine.begin() as conn:
+        await conn.execute(
+            text("INSERT INTO topup_reversals (id, wallet_id, topup_id, kind, amount_cents, state, taken_cents) "
+                 "VALUES (:id, :w, :t, 'refund', 3000, 'taken', 0)"),
+            {"id": refund["id"], "w": customer.wallet_id, "t": topup_id})
+    results = dict(await stack.services.topups.reconcile_reversals(duration("1h")))
+    assert results[refund["id"]] == "applied"
+    assert await money(customer) == (7_000, 0)
+    assert dict(await stack.services.topups.reconcile_reversals(duration("1h")))[refund["id"]] == "ignored"
+    assert (await history(customer))[1:] == [("reversal", -3_000)]
+
+
+async def test_reconcile_reports_a_dispute_that_is_lost_after_it_was_won(
+    stack: Stack, customer: Customer, caplog: pytest.LogCaptureFixture
+) -> None:
+    _, intent_id = await paid_topup(stack, customer)
+    dispute = stack.stripe.dispute(intent_id)
+    await stack.stripe.drain()
+    stack.stripe.update_dispute(dispute["id"], "won")
+    await stack.stripe.drain()
+    stack.stripe.update_dispute(dispute["id"], "lost")
+    await stack.stripe.drain()
+    # An event can be late, so it changes nothing. Reconcile reads the present state.
+    assert await money(customer) == (10_000, 0)
+    assert "lost" not in caplog.text
+    for _ in range(2):  # as long as Stripe says so
+        assert dict(await stack.services.topups.reconcile_reversals(duration("1h")))[dispute["id"]] == "mismatch"
+    assert f"{dispute['id']} lost" in caplog.text and "returned" in caplog.text
+    assert await money(customer) == (10_000, 0)
+
+
+async def test_event_of_an_old_api_version_is_reported(
+    stack: Stack, customer: Customer, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Before 2024-10-28 Stripe sends no `refund.*` event for a card payment. The service sees the version
+    in every event, so it can say so before the first refund is missed."""
+    _, intent_id = await paid_topup(stack, customer)
+    event = find_event(stack.stripe, intent_id, "payment_intent.succeeded")
+    await deliver(stack, {**event, "api_version": "2024-10-28.acacia"}, {**event, "api_version": None})
+    assert "API version" not in caplog.text
+    await deliver(stack, {**event, "api_version": "2024-06-20"})
+    assert "API version 2024-06-20" in caplog.text
+
+
 async def test_reconcile_of_a_paid_topup_while_stripe_is_down(
     stack: Stack, customer: Customer, monkeypatch: pytest.MonkeyPatch
 ) -> None:

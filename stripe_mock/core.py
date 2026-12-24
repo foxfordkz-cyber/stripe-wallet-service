@@ -59,6 +59,7 @@ class MockStripe:
     intents: dict[str, dict[str, Any]] = field(default_factory=dict)
     refunds: dict[str, dict[str, Any]] = field(default_factory=dict)
     disputes: dict[str, dict[str, Any]] = field(default_factory=dict)
+    webhook_endpoints: list[dict[str, Any]] = field(default_factory=list)
     events: dict[str, dict[str, Any]] = field(default_factory=dict)
     # idempotency key -> (request fingerprint, response snapshot)
     _idempotency: dict[str, tuple[str, dict[str, Any]]] = field(default_factory=dict)

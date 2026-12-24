@@ -128,6 +128,12 @@ async def list_disputes(request: Request) -> JSONResponse:
     return _list("dispute", request)
 
 
+@app.get("/v1/webhook_endpoints")
+async def list_webhook_endpoints(request: Request) -> JSONResponse:
+    return JSONResponse({"object": "list", "url": "/v1/webhook_endpoints", "has_more": False,
+                         "data": mock(request).webhook_endpoints})
+
+
 # --- control ------------------------------------------------------------------------------
 
 

@@ -3,6 +3,8 @@
 created --pay (enough money)--> paid --cancel--> cancelled
                                    +--fulfill--> fulfilled
 
+A wallet with a debt cannot pay: its balance is zero, and the refusal is `wallet_in_debt`.
+
 pay/cancel results are stored per (wallet, action, Idempotency-Key) in the same transaction as
 their effect, so a repeated key replays the original HTTP status, result code and entry number.
 """
@@ -111,6 +113,8 @@ class OrderService:
     @staticmethod
     async def _pay(session: AsyncSession, wallet: Wallet, order: Order) -> Effect:
         if order.status == "created":
+            if wallet.debt_cents > 0:
+                return 409, "wallet_in_debt", None
             if wallet.balance_cents < order.amount_cents:
                 return 409, "insufficient_funds", None
             seq = await append_entry(session, wallet, kind="debit", delta_cents=-order.amount_cents, order_id=order.id)

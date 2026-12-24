@@ -5,11 +5,20 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 CHECKS: dict[str, str] = {
-    # 1. stored balance == sum of entries, non-negative; seq numbered 1..last_seq without gaps
-    "balance equals SUM(delta_cents)": """
-        SELECT w.id, w.balance_cents, COALESCE(SUM(e.delta_cents), 0) AS ledger_sum
+    # 1. balance - debt == sum of entries, neither is negative and one is zero; seq numbered 1..last_seq
+    "balance minus debt equals SUM(delta_cents)": """
+        SELECT w.id, w.balance_cents, w.debt_cents, COALESCE(SUM(e.delta_cents), 0) AS ledger_sum
         FROM wallets w LEFT JOIN ledger_entries e ON e.wallet_id = w.id
-        GROUP BY w.id HAVING w.balance_cents <> COALESCE(SUM(e.delta_cents), 0) OR w.balance_cents < 0
+        GROUP BY w.id HAVING w.balance_cents <> GREATEST(COALESCE(SUM(e.delta_cents), 0), 0)
+                          OR w.debt_cents <> GREATEST(-COALESCE(SUM(e.delta_cents), 0), 0)
+    """,
+    # Only money taken back by Stripe may push the running sum down below zero: no payment on credit.
+    "only a reversal goes below zero": """
+        SELECT * FROM (
+            SELECT wallet_id, seq, kind, delta_cents,
+                   SUM(delta_cents) OVER (PARTITION BY wallet_id ORDER BY seq) AS running
+            FROM ledger_entries
+        ) r WHERE running < 0 AND delta_cents < 0 AND kind <> 'reversal'
     """,
     "seq is 1..last_seq without gaps": """
         SELECT w.id, w.last_seq, COUNT(e.seq) AS n, COALESCE(MAX(e.seq), 0) AS max_seq, COALESCE(MIN(e.seq), 1) AS min_seq
@@ -20,7 +29,7 @@ CHECKS: dict[str, str] = {
     # 2. succeeded top-up: exactly one credit of its amount; pending/failed: none
     "top-up credits match status": """
         SELECT t.id, t.status, COUNT(e.seq) AS credits, COALESCE(SUM(e.delta_cents), 0) AS credited
-        FROM topups t LEFT JOIN ledger_entries e ON e.topup_id = t.id AND e.wallet_id = t.wallet_id
+        FROM topups t LEFT JOIN ledger_entries e ON e.topup_id = t.id AND e.wallet_id = t.wallet_id AND e.kind = 'topup'
         GROUP BY t.id
         HAVING (t.status = 'succeeded' AND (COUNT(e.seq) <> 1 OR COALESCE(SUM(e.delta_cents), 0) <> t.amount_cents))
             OR (t.status <> 'succeeded' AND COUNT(e.seq) <> 0)
@@ -31,6 +40,21 @@ CHECKS: dict[str, str] = {
         LEFT JOIN orders o ON o.id = e.order_id
         WHERE (e.topup_id IS NOT NULL AND t.wallet_id <> e.wallet_id)
            OR (e.order_id IS NOT NULL AND o.wallet_id <> e.wallet_id)
+    """,
+    # 4. refunds and disputes at Stripe: a credited top-up gives back what they ask, at most its amount
+    "reversed amount matches the refunds and disputes": """
+        SELECT t.id, t.status, t.amount_cents, t.reversed_cents, COALESCE(SUM(r.amount_cents), 0) AS asked,
+               COALESCE(SUM(r.taken_cents), 0) AS taken
+        FROM topups t LEFT JOIN topup_reversals r ON r.topup_id = t.id AND r.state IN ('pending', 'taken')
+        GROUP BY t.id
+        HAVING t.reversed_cents <> COALESCE(SUM(r.taken_cents), 0)
+            OR t.reversed_cents <> CASE WHEN t.status = 'succeeded'
+                                        THEN LEAST(t.amount_cents, COALESCE(SUM(r.amount_cents), 0)) ELSE 0 END
+    """,
+    "every reversal has taken what the ledger says": """
+        SELECT r.id, r.state, r.taken_cents, COALESCE(SUM(e.delta_cents), 0) AS moved
+        FROM topup_reversals r LEFT JOIN ledger_entries e ON e.reversal_id = r.id AND e.topup_id = r.topup_id
+        GROUP BY r.id HAVING r.taken_cents <> -COALESCE(SUM(e.delta_cents), 0)
     """,
     # 3. order entries follow the transition table; amounts equal the frozen price
     "order entries match status": """

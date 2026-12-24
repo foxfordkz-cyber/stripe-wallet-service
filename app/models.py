@@ -36,9 +36,12 @@ TOPUP_MAX_CENTS = 99_999_999
 
 ORDER_STATUSES = ("created", "paid", "cancelled", "fulfilled")
 TOPUP_STATUSES = ("pending", "succeeded", "failed")
-LEDGER_KINDS = ("topup", "debit", "refund")
+LEDGER_KINDS = ("topup", "debit", "refund", "reversal", "reversal_return")
 ORDER_ACTIONS = ("pay", "cancel")
 EVENT_OUTCOMES = ("applied", "ignored", "mismatch")
+REVERSAL_KINDS = ("refund", "dispute")
+# In this order: a reversal only moves to the right (docs/architecture.md, section 4).
+REVERSAL_STATES = ("watching", "pending", "taken", "returned")
 
 
 def _in(column: str, values: tuple[str, ...]) -> str:
@@ -63,12 +66,16 @@ class Wallet(Base):
     id: Mapped[uuid.UUID] = _id()
     owner_id: Mapped[str] = mapped_column(Text, nullable=False)
     balance_cents: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default=text("0"))
+    # Money taken back by Stripe after the customer had spent it. The ledger sum is balance - debt.
+    debt_cents: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default=text("0"))
     last_seq: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default=text("0"))
     created_at: Mapped[datetime] = _created_at()
 
     __table_args__ = (
         UniqueConstraint("owner_id"),
         CheckConstraint("balance_cents >= 0", name="balance_non_negative"),
+        CheckConstraint("debt_cents >= 0", name="debt_non_negative"),
+        CheckConstraint("balance_cents = 0 OR debt_cents = 0", name="balance_or_debt"),
         CheckConstraint("last_seq >= 0", name="last_seq_non_negative"),
     )
 
@@ -107,6 +114,8 @@ class Topup(Base):
     create_key: Mapped[str] = mapped_column(Text, nullable=False)
     stripe_payment_intent_id: Mapped[str | None] = mapped_column(Text)
     failure_code: Mapped[str | None] = mapped_column(Text)
+    # How much of the credit refunds and disputes at Stripe have taken back.
+    reversed_cents: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default=text("0"))
     created_at: Mapped[datetime] = _created_at()
     updated_at: Mapped[datetime] = _created_at()
 
@@ -122,8 +131,41 @@ class Topup(Base):
         CheckConstraint(
             "status <> 'succeeded' OR stripe_payment_intent_id IS NOT NULL", name="succeeded_has_intent"
         ),
+        CheckConstraint(
+            "reversed_cents BETWEEN 0 AND amount_cents AND (reversed_cents = 0 OR status = 'succeeded')",
+            name="reversed_range",
+        ),
         Index(None, "wallet_id", "created_at", "id"),
         Index("ix_topups_pending_created_at", "created_at", postgresql_where=text("status = 'pending'")),
+    )
+
+
+class TopupReversal(Base):
+    """A refund or a dispute of a top-up made at Stripe, in its latest known state."""
+
+    __tablename__ = "topup_reversals"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)  # the Stripe ID, re_... or du_...
+    wallet_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    topup_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    kind: Mapped[str] = mapped_column(Text, nullable=False)
+    amount_cents: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    state: Mapped[str] = mapped_column(Text, nullable=False)
+    # What the ledger has taken for this row now; less than the amount if the top-up is used up.
+    taken_cents: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default=text("0"))
+    created_at: Mapped[datetime] = _created_at()
+    updated_at: Mapped[datetime] = _created_at()
+
+    __table_args__ = (
+        ForeignKeyConstraint(["wallet_id", "topup_id"], ["topups.wallet_id", "topups.id"]),
+        UniqueConstraint("wallet_id", "topup_id", "id"),
+        CheckConstraint("amount_cents > 0", name="amount_positive"),
+        CheckConstraint(_in("kind", REVERSAL_KINDS), name="kind"),
+        CheckConstraint(_in("state", REVERSAL_STATES), name="state"),
+        CheckConstraint(
+            "taken_cents BETWEEN 0 AND amount_cents AND (taken_cents = 0 OR state IN ('pending', 'taken'))",
+            name="taken_range",
+        ),
     )
 
 
@@ -140,18 +182,29 @@ class LedgerEntry(Base):
     delta_cents: Mapped[int] = mapped_column(BigInteger, nullable=False)
     order_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     topup_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    reversal_id: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = _created_at()
 
     __table_args__ = (
         ForeignKeyConstraint(["wallet_id"], ["wallets.id"]),
         ForeignKeyConstraint(["wallet_id", "order_id"], ["orders.wallet_id", "orders.id"]),
         ForeignKeyConstraint(["wallet_id", "topup_id"], ["topups.wallet_id", "topups.id"]),
+        ForeignKeyConstraint(
+            ["wallet_id", "topup_id", "reversal_id"],
+            ["topup_reversals.wallet_id", "topup_reversals.topup_id", "topup_reversals.id"],
+            name="fk_ledger_entries_reversal",
+        ),
         CheckConstraint("seq > 0", name="seq_positive"),
         CheckConstraint(
             "(kind = 'topup' AND topup_id IS NOT NULL AND order_id IS NULL AND delta_cents > 0)"
             " OR (kind = 'debit' AND order_id IS NOT NULL AND topup_id IS NULL AND delta_cents < 0)"
-            " OR (kind = 'refund' AND order_id IS NOT NULL AND topup_id IS NULL AND delta_cents > 0)",
+            " OR (kind = 'refund' AND order_id IS NOT NULL AND topup_id IS NULL AND delta_cents > 0)"
+            " OR (kind = 'reversal' AND topup_id IS NOT NULL AND order_id IS NULL AND delta_cents < 0)"
+            " OR (kind = 'reversal_return' AND topup_id IS NOT NULL AND order_id IS NULL AND delta_cents > 0)",
             name="kind_source_sign",
+        ),
+        CheckConstraint(
+            "(kind IN ('reversal', 'reversal_return')) = (reversal_id IS NOT NULL)", name="reversal_source"
         ),
         Index("uq_ledger_entries_topup", "topup_id", unique=True, postgresql_where=text("kind = 'topup'")),
         Index("uq_ledger_entries_debit", "order_id", unique=True, postgresql_where=text("kind = 'debit'")),

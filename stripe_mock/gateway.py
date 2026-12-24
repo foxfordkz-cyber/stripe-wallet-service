@@ -2,8 +2,9 @@
 between the service and the provider without a network hop."""
 
 import uuid
+from datetime import datetime
 
-from app.payments.gateway import IntentSnapshot, ProviderRejected, ProviderUnavailable
+from app.payments.gateway import IntentSnapshot, ProviderRejected, ProviderUnavailable, ReversalSnapshot
 from stripe_mock.core import LostResponse, MockError, MockStripe
 
 _DEFINITIVE_STATUSES = frozenset({400, 402, 404})
@@ -45,6 +46,14 @@ class MockGateway:
             return IntentSnapshot.from_object(self.core.cancel_intent(intent_id))
         except MockError as exc:
             raise _translate(exc) from exc
+
+    async def list_reversals(
+        self, *, intent_id: str | None = None, created_since: datetime | None = None
+    ) -> list[ReversalSnapshot]:
+        since = int(created_since.timestamp()) if created_since else 0
+        pages = [self.core.list_objects(kind, payment_intent=intent_id, created_gte=since, limit=1_000_000)
+                 for kind in ("refund", "dispute")]
+        return [ReversalSnapshot.from_object(obj) for page in pages for obj in page["data"]]
 
     async def aclose(self) -> None:
         await self.core.drain()

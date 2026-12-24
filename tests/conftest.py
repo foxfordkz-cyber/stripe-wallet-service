@@ -23,6 +23,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import asyncpg
 import httpx
@@ -43,6 +44,9 @@ from stripe_mock.gateway import MockGateway
 from tests.support.customer import Customer
 from tests.support.invariants import assert_invariants
 from tests.support.safety import UnsafeTestDatabase, check_disposable
+
+if TYPE_CHECKING:
+    from tests.support.worker import Stand
 
 ROOT = Path(__file__).resolve().parents[1]
 TEST_DATABASE_URL = os.environ.get(
@@ -200,3 +204,13 @@ def make_customer(stack: Stack) -> MakeCustomer:
 @pytest.fixture
 async def customer(make_customer: MakeCustomer) -> Customer:
     return await make_customer()
+
+
+@pytest.fixture
+async def stand(stack: Stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator["Stand"]:
+    """Worker processes next to the application of the test, with the same database and the same Stripe mock."""
+    from tests.support.worker import worker_stand  # it imports this module
+
+    monkeypatch.setenv("MOCK_WEBHOOK_SECRET", WEBHOOK_SECRET)
+    async with worker_stand(stack, tmp_path) as ready:
+        yield ready

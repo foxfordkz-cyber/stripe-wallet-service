@@ -42,6 +42,9 @@ EVENT_OUTCOMES = ("applied", "ignored", "mismatch")
 REVERSAL_KINDS = ("refund", "dispute")
 # In this order: a reversal only moves to the right (docs/architecture.md, section 4).
 REVERSAL_STATES = ("watching", "pending", "taken", "returned")
+# What the worker does. The two sweeps are one row each and repeat; the others are one row for a top-up.
+SWEEP_KINDS = ("sweep_pending", "sweep_reversals")
+TOPUP_TASK_KINDS = ("topup_pending", "topup_reversal")
 
 
 def _in(column: str, values: tuple[str, ...]) -> str:
@@ -250,3 +253,34 @@ class StripeEvent(Base):
     created_at: Mapped[datetime] = _created_at()
 
     __table_args__ = (CheckConstraint(_in("outcome", EVENT_OUTCOMES), name="outcome"),)
+
+
+class WorkerTask(Base):
+    """The queue of the worker (services/tasks.py). It says who asks Stripe about a top-up and when, never whether
+    money moves. If the table is lost, the next sweep fills it again from `topups` and from Stripe.
+
+    `topup_id` has no foreign key on purpose. Its check would lock the row in `topups`, so one busy wallet would
+    stop the sweep for everybody, and a sweep would hold rows of many top-ups against the one lock order."""
+
+    __tablename__ = "worker_tasks"
+
+    key: Mapped[str] = mapped_column(Text, primary_key=True)  # the kind of a sweep, or the top-up ID
+    kind: Mapped[str] = mapped_column(Text, nullable=False)
+    topup_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    # When the task may be taken. While a worker has it, this is the end of the lease.
+    run_at: Mapped[datetime] = _created_at()
+    # Counted when the task is taken, so a task that kills its worker is counted too.
+    attempts: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default=text("0"))
+    # New for every attempt. A worker that was frozen for longer than its lease cannot finish the task of another.
+    lease: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    last_error: Mapped[str | None] = mapped_column(Text)
+    gave_up_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = _created_at()
+
+    __table_args__ = (
+        CheckConstraint(_in("kind", (*SWEEP_KINDS, *TOPUP_TASK_KINDS)), name="kind"),
+        CheckConstraint(f"(topup_id IS NULL) = ({_in('kind', SWEEP_KINDS)})", name="topup"),
+        CheckConstraint("gave_up_at IS NULL OR topup_id IS NOT NULL", name="sweeps_go_on"),
+        CheckConstraint("attempts >= 0", name="attempts_non_negative"),
+        Index("ix_worker_tasks_due", "run_at", postgresql_where=text("gave_up_at IS NULL")),
+    )

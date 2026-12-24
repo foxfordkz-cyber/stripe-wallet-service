@@ -1,5 +1,5 @@
 # Local stack. Defaults are dev-only values; override them in .env (see .env.example).
-#   docker compose --profile mock up --build   # API + PostgreSQL + Stripe mock
+#   docker compose --profile mock up --build   # API + worker + PostgreSQL + Stripe mock
 #   docker compose up --build                  # API against real Stripe test mode (set STRIPE_* in .env)
 
 x-app-env: &app-env
@@ -42,9 +42,24 @@ services:
   api:
     build: .
     mem_limit: 256m
+    # Longer than one request to Stripe (10 s), so a request that is running can finish.
+    stop_grace_period: 20s
     environment: *app-env
     ports:
       - "127.0.0.1:${API_PORT:-8000}:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  # Reconcile on a schedule. Not needed if cron runs `python -m app.cli reconcile`.
+  worker:
+    build: .
+    # WORKER_ARGS=--apply-reversals also applies refunds and disputes; without it they are only logged.
+    command: python -m app.cli worker ${WORKER_ARGS:-}
+    mem_limit: 256m
+    stop_grace_period: 20s
+    restart: unless-stopped
+    environment: *app-env
     depends_on:
       migrate:
         condition: service_completed_successfully

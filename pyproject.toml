@@ -15,7 +15,8 @@ dependencies = [
     "alembic>=1.14",
     "pydantic>=2.9",
     "pydantic-settings>=2.6",
-    "stripe>=11",
+    # One major version: each one speaks another version of the Stripe API. Raise it by hand, with the tests.
+    "stripe>=17,<18",
     "pyjwt>=2.9",
     "httpx>=0.27",
 ]

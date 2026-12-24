@@ -1,0 +1,57 @@
+# Red on purpose, for one run: each job breaks the worker in one way, and the tests must notice it.
+name: Faults
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  fault:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: confirms the task before the work
+            file: app/worker.py
+            old: "                await self._attempt(task)\n"
+            new: "                await self.queue.done(task)\n                await self._attempt(task)\n"
+          - name: takes a task without a lease
+            file: app/services/tasks.py
+            old: "task.run_at = now + self.lease_of(task)"
+            new: "task.run_at = now"
+          - name: does not check whose lease it is
+            file: app/services/tasks.py
+            old: "return and_(WorkerTask.key == task.key, WorkerTask.lease == task.lease)"
+            new: "return and_(WorkerTask.key == task.key)"
+          - name: does not count attempts when it takes a task
+            file: app/services/tasks.py
+            old: "            task.attempts += 1\n"
+            new: ""
+          - name: ignores SIGTERM
+            file: app/worker.py
+            old: "    stop_after_signal(worker, settings.worker_stop_timeout_s)\n"
+            new: ""
+          - name: ends when the database is away
+            file: app/worker.py
+            old: "                failures += 1\n"
+            new: "                raise\n"
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Break it
+        env:
+          FILE: ${{ matrix.file }}
+          OLD: ${{ matrix.old }}
+          NEW: ${{ matrix.new }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib
+          path = pathlib.Path(os.environ["FILE"])
+          source = path.read_text()
+          assert source.count(os.environ["OLD"]) == 1
+          path.write_text(source.replace(os.environ["OLD"], os.environ["NEW"]))
+          PY
+          git diff
+      - run: scripts/demo.sh -- tests/test_worker.py tests/test_worker_crash.py -q --tb=line

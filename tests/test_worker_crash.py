@@ -38,6 +38,9 @@ async def test_killed_while_it_credits_a_lost_payment(
         await worker.paused()
         assert await customer.balance() == at_the_kill
         await worker.kill()
+    # The task is still there. Without this check the next sweep would hide a queue that loses tasks.
+    task = await stand.task(topup_id)
+    assert (task and task["attempts"]) == {"sweep_taken": None, "sweep_committed": 0}.get(place, 1)
 
     async with stand.worker() as worker:
         await stand.settled(topup_id, by=worker)

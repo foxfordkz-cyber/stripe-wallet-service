@@ -78,3 +78,13 @@ jobs:
           python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
           .venv/bin/python scripts/smoke.py
           docker compose --profile mock down
+      - name: The worker of Compose finds a lost payment and stops cleanly
+        env:
+          WORKER_ARGS: --every 2s --older-than 0s
+        run: |
+          docker compose --profile mock up -d
+          .venv/bin/python scripts/smoke_worker.py
+          docker compose stop worker
+          docker compose logs worker
+          test "$(docker inspect -f '{{.State.ExitCode}}' "$(docker compose ps -aq worker)")" = 0
+          docker compose --profile mock down

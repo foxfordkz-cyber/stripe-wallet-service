@@ -10,7 +10,7 @@ You need Docker with Compose v2. Python 3.12 is needed only for the smoke script
 docker compose --profile mock up -d --build
 ```
 
-This starts `db` (PostgreSQL 17, 512 MB), `migrate` (runs `alembic upgrade head` and exits), `api` (port 8000) and `stripe-mock` (port 12111). The ports are open on `127.0.0.1` only. The secrets are placeholders from `docker-compose.yml`; to change them, copy `.env.example` to `.env`.
+This starts `db` (PostgreSQL 17, 512 MB), `migrate` (runs `alembic upgrade head` and exits), `api` (port 8000), `worker` (no port) and `stripe-mock` (port 12111). The ports are open on `127.0.0.1` only. The secrets are placeholders from `docker-compose.yml`; to change them, copy `.env.example` to `.env`.
 
 The main scenario in one command. It creates a new customer, tops up, pays and cancels an order:
 
@@ -120,12 +120,16 @@ The code has no defaults for `DATABASE_URL`, `STRIPE_API_KEY`, `STRIPE_WEBHOOK_S
 | `DB_LOCK_TIMEOUT_MS`, `DB_STATEMENT_TIMEOUT_MS`, `TX_RETRY_ATTEMPTS` | Limits for a burst of requests | 5000, 15000, 3 |
 | `DB_IDLE_IN_TRANSACTION_TIMEOUT_MS` | After this time without a statement PostgreSQL ends an open transaction and frees its locks | 10000 |
 | `DB_POOL_SIZE`, `DB_MAX_OVERFLOW`, `DB_POOL_TIMEOUT_S` | Connections of one process: always kept, extra in a burst, and how many seconds a request waits for a free one | 10, 5, 5 |
+| `WORKER_LEASE_S` | How long a task belongs to one worker, and so how long it waits after this worker was killed. One attempt has 80% of it | 120 |
+| `WORKER_MAX_ATTEMPTS`, `WORKER_RETRY_BASE_S`, `WORKER_RETRY_MAX_S` | When a task is given up, the first pause, and the longest pause. The pause doubles | 30, 60, 3600: a little more than 24 hours |
+| `WORKER_POLL_S`, `WORKER_STOP_TIMEOUT_S` | How often an idle worker looks into the queue, and how long it may finish its task after SIGTERM | 2, 15 |
+| `WORKER_ARGS` | Compose only: options of the `worker` command, for example `--apply-reversals` | Empty |
 | `API_PORT`, `POSTGRES_PORT`, `STRIPE_MOCK_PORT` | Ports on `127.0.0.1` | 8000, 5432, 12111 |
 | `TEST_DATABASE_URL` | Database of the tests, dropped and created again | `...@127.0.0.1:5432/wallet_test` |
 | `TEST_DATABASE_ALLOW_HOST` | A host that is not local on which the tests may drop a `*_test` database; the demo stack sets `db` | Not set |
 | `TEST_ISOLATION` | Isolation level of the test database | `read committed` |
 
-`docker-compose.yml` does not pass the `DB_*` and `TX_*` limits to the containers. To change them there, add them to `x-app-env`. If the database runs at REPEATABLE READ or SERIALIZABLE, raise `TX_RETRY_ATTEMPTS`; see [testing.md](testing.md#isolation-levels).
+`docker-compose.yml` does not pass the `DB_*`, `TX_*` and `WORKER_*` limits to the containers, except `WORKER_ARGS`. To change them there, add them to `x-app-env`. If the database runs at REPEATABLE READ or SERIALIZABLE, raise `TX_RETRY_ATTEMPTS`; see [testing.md](testing.md#isolation-levels).
 
 ## Release with refunds and disputes (migrations 0003 and 0004)
 
@@ -151,17 +155,32 @@ So this release has a short pause. Stripe repeats the webhooks that it could not
 
 **The way back.** Until the first refund or dispute is stored: stop the new version, run `alembic downgrade 0002` with the new image, start the old version. After that there is only a fix forward. The downgrade is refused, because it would delete the history, and the old image does not start on the new schema, because its `migrate` step does not know the revision. A refused downgrade has already undone the migrations after `0003`, also the triggers that compare balances with the ledger: run `alembic upgrade head` before the new version starts again.
 
+## Release with the worker (migration 0006)
+
+`0006` only adds the table `worker_tasks`, so the version before it can go on working. Then choose one way:
+
+- **The worker.** `docker compose up -d worker`, and remove `reconcile` from cron. If the [first report of refunds and disputes](#release-with-refunds-and-disputes-migrations-0003-and-0004) is read and applied, set `WORKER_ARGS=--apply-reversals` in `.env`. Without it the worker writes them to the log and changes nothing for them.
+- **Cron.** Nothing changes. Do not start the worker: `docker compose up -d --scale worker=0`.
+
+Both at the same time are safe for the money, but Stripe is asked twice.
+
 ## Daily work
 
 - **Migrations.** The `migrate` service runs `alembic upgrade head` before `api` starts. For a new migration run `alembic revision -m "..."` (the template is `migrations/script.py.mako`), then `alembic check` must say "No new upgrade operations detected".
 - **Reconcile.** `docker compose exec api python -m app.cli reconcile --older-than 15m` goes through all `pending` top-ups older than the limit and prints `topup_id status` for each. Then it reads the refunds and disputes created at Stripe in the last 120 days (`--reversals-within 120d`).
   - **Without `--apply-reversals` it only reports them** and changes no row for them. `would_apply` is a refund or dispute that is not in the wallet yet, with the balance and the debt after it.
-  - With `--apply-reversals` it applies them and prints those that changed something or did not fit. This is the line for cron, after the [first run](#release-with-refunds-and-disputes-migrations-0003-and-0004): `reconcile --older-than 15m --apply-reversals`. There is no scheduler in the service.
+  - With `--apply-reversals` it applies them and prints those that changed something or did not fit. This is the line for cron, after the [first run](#release-with-refunds-and-disputes-migrations-0003-and-0004): `reconcile --older-than 15m --apply-reversals`. The worker does the same without cron.
   - `unknown` is a payment that is not a top-up. `mismatch` needs a person, for example a dispute that is `lost` at Stripe after it was won and given back. If it is gone in the next run, an event arrived during the first one.
   - A pending top-up that turns out to be paid gets its credit and its refunds together, with or without the option.
   - It also names the webhook endpoints whose API version is older than `2024-10-28.acacia` or not known.
   - `database_busy` is a wallet that stayed locked for longer than the lock timeout. The run goes on without it.
   - The exit code is 1 if Stripe was not available or a wallet was busy, so something is left for the next run.
+- **The worker.** `docker compose logs -f worker` shows every sweep and every top-up. `docker compose up -d --scale worker=2` starts a second one.
+  - `docker compose exec api python -m app.cli tasks` prints the tasks that were given up and those that failed and will be tried again, with the last error. The exit code is 1 if something was given up, so a monitor can call it.
+  - When the reason is repaired: `python -m app.cli tasks --retry TOPUP_ID`, or `--retry all`. This is always safe, because the state is read from Stripe again.
+  - A task that was given up disappears by itself if the top-up is settled in another way.
+  - `no answer from the queue` in the log: the database is away. The worker waits, at most 30 seconds between two tries, and goes on without a restart.
+  - The worker does not look at the API version of the webhook endpoints. Run `reconcile` once after a change at Stripe.
 - **The Stripe library.** `pyproject.toml` allows one major version. The library sends its own [API version](https://docs.stripe.com/sdks/versioning) with every request, so a new major version can change the answers of Stripe. Raise it by hand, read its changelog and run the tests. The API version of the webhook endpoint is separate.
 - **What to look at when something is wrong.** `stripe_events` with `outcome = 'mismatch'`, `topups` that are `pending` for longer than the reconcile limit, `failure_code` of top-ups, and the `WARNING` and `ERROR` lines of the `wallet.topups` logger. Secrets, tokens and card data are not written to the logs.
 - **Find a payment that was not credited.** `intent_id` is the PaymentIntent at Stripe:

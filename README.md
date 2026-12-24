@@ -15,7 +15,7 @@ You need Docker with Compose v2 and bash.
 ```bash
 git clone https://github.com/foxfordkz-cyber/stripe-wallet-service && cd stripe-wallet-service
 scripts/demo.sh          # $100 on the wallet, two orders of $80 paid at the same time
-scripts/demo.sh --full   # all 209 tests
+scripts/demo.sh --full   # all 217 tests
 ```
 
 The script starts PostgreSQL 17 and a test container, runs the migrations and the tests, and removes everything it created. It publishes no ports and does not read your `.env` or `DATABASE_URL`. The exit code is the one of pytest.
@@ -112,7 +112,7 @@ docker compose up -d db
 - **Real Stripe.** The code uses the official library, but no automatic test talks to Stripe, and the mock covers only the part of PaymentIntents, refunds and disputes used here. Test mode only: a live PaymentIntent is treated as a mismatch.
 - **What to do about a debt.** It blocks payments and is paid by the next money that comes in. Only a line in the log reports it. There is no write-off, an order that is paid but not delivered is not stopped, and the dispute fee of Stripe is not counted.
 - **Payments with a wrong amount.** They are recorded and logged as errors, but there is no alert and no command to credit or close them. A person has to look.
-- **No scheduler.** After a lost webhook a top-up stays `pending`, or a refund stays in the balance, until `reconcile` runs, so it must be put on cron.
+- **No scheduler.** After a lost webhook a top-up stays `pending`, or a refund stays in the balance, until `reconcile` runs, so it must be put on cron. For refunds and disputes the command only reports; `--apply-reversals` applies them.
 - **The owner of the tables can bypass the ledger triggers.** They stop a wrong query, not an administrator. Production needs a separate database role.
 - **Stricter isolation levels need more retries.** The results stay correct, but with the default 3 attempts a burst on one wallet gives some clients `503`, and they have to repeat the request.
 - **No partial refunds of an order, withdrawals, other currencies, metrics or rate limits.** Load was not measured.

@@ -1,4 +1,4 @@
-"""Migration 0002 on a database that already holds money: up, down, up again, then down to nothing."""
+"""Migrations 0002 and 0003 on a database that already holds money: up, down and up again."""
 
 import asyncio
 import os
@@ -94,3 +94,39 @@ async def test_truncate_trigger_goes_up_and_down_over_existing_rows(scratch: Asy
     await alembic(scratch, "downgrade", "base")
     async with scratch.connect() as conn:
         assert await conn.scalar(text("SELECT to_regclass('ledger_entries')")) is None
+
+
+async def test_reversals_migration_keeps_rows_and_refuses_to_forget_reversals(scratch: AsyncEngine) -> None:
+    await alembic(scratch, "upgrade", "0002")
+    async with scratch.begin() as conn:
+        wallet = await conn.scalar(
+            text("INSERT INTO wallets (owner_id, balance_cents, last_seq) VALUES ('alice', 1000, 1) RETURNING id"))
+        topup = await conn.scalar(
+            text("INSERT INTO topups (wallet_id, amount_cents, status, create_key, stripe_payment_intent_id) "
+                 "VALUES (:w, 1000, 'succeeded', 'k', 'pi_1') RETURNING id"), {"w": wallet})
+        await conn.execute(
+            text("INSERT INTO ledger_entries (wallet_id, seq, kind, delta_cents, topup_id) VALUES (:w, 1, 'topup', 1000, :t)"),
+            {"w": wallet, "t": topup})
+    rows = await ledger(scratch)
+
+    await alembic(scratch, "upgrade", "0003")
+    assert await ledger(scratch) == [(*row, None) for row in rows]
+    async with scratch.connect() as conn:
+        assert (await conn.execute(text("SELECT balance_cents, debt_cents FROM wallets"))).one() == (1000, 0)
+        assert await conn.scalar(text("SELECT reversed_cents FROM topups")) == 0
+    await alembic(scratch, "downgrade", "0002")
+    assert await ledger(scratch) == rows
+    await alembic(scratch, "upgrade", "0003")
+    assert await refusal(scratch, "TRUNCATE ledger_entries CASCADE") == "23001"  # the triggers are still there
+
+    # With a refund in the ledger there is no way back that keeps the history, so the downgrade fails.
+    async with scratch.begin() as conn:
+        await conn.execute(
+            text("INSERT INTO topup_reversals (id, wallet_id, topup_id, kind, amount_cents, state, taken_cents) "
+                 "VALUES ('re_1', :w, :t, 'refund', 400, 'taken', 400)"), {"w": wallet, "t": topup})
+        await conn.execute(
+            text("INSERT INTO ledger_entries (wallet_id, seq, kind, delta_cents, topup_id, reversal_id) "
+                 "VALUES (:w, 2, 'reversal', -400, :t, 're_1')"), {"w": wallet, "t": topup})
+    with pytest.raises(AssertionError, match="ck_ledger_entries_kind_source_sign"):
+        await alembic(scratch, "downgrade", "0002")
+    assert len(await ledger(scratch)) == 2

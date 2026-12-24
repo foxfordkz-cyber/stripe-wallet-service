@@ -11,8 +11,8 @@ It waits for a `pg_isready` health check, runs `alembic upgrade head` and `alemb
 | Command | What it runs |
 | --- | --- |
 | `scripts/demo.sh` | $100 against two orders of $80: 3 tests |
-| `scripts/demo.sh --full` | All 209 tests at READ COMMITTED |
-| `scripts/demo.sh --isolation "repeatable read"` | All 209 tests at another isolation level (also `serializable`) |
+| `scripts/demo.sh --full` | All 214 tests at READ COMMITTED |
+| `scripts/demo.sh --isolation "repeatable read"` | All 214 tests at another isolation level (also `serializable`) |
 | `scripts/demo.sh -- ARGS` | pytest with your arguments |
 
 [CI](../.github/workflows/ci.yml) runs `ruff check .`, the first two commands, and the third one for both levels. It runs on every pull request and on every push to `main`.
@@ -100,6 +100,7 @@ Not tested: at SERIALIZABLE PostgreSQL may also cancel one of the short reads wi
 | [test_ledger_immutability.py](../tests/test_ledger_immutability.py) | 11 | Triggers refuse `UPDATE`, `DELETE` and `TRUNCATE`, and how the table owner can bypass them. The database refuses a second credit and a negative balance. A crash after the ledger insert and before the commit (in a payment and in a webhook) leaves no trace, and a retry applies the effect once |
 | [test_migrations.py](../tests/test_migrations.py) | 2 | Migration `0002` on a database with entries: up, down, up again and down to an empty schema. Migration `0003`: up, down and up again, and its downgrade is refused if the ledger already has a refund. The rows do not change |
 | [test_security.py](../tests/test_security.py) | 38 | Wallets are separated (foreign orders and top-ups are `404`, a foreign cursor is empty), signatures cover the raw bytes, `/internal/*` needs the exact service token, `/control/*` is not in the API, no start with empty or placeholder secrets and real Stripe, no secrets in logs and error bodies, `no-store`, broken cursors give `422`, amount limits |
+| [test_limits.py](../tests/test_limits.py) | 5 | No free connection is `503` with `Retry-After` for a read, a write and a webhook, and the lock timeout frees the connections of a hot wallet. A webhook of exactly 1 MiB is accepted, one byte more is `413`, also without or with a false `Content-Length` |
 | [test_db_safety.py](../tests/test_db_safety.py) | 12 | The guard of the test database accepts only a disposable `*_test` on a local or named host, and refuses `wallet`, `postgres`, names with quotes, remote hosts, other databases than PostgreSQL and the address from `DATABASE_URL` |
 
-The number of tests over time, from `pytest --collect-only -q` on each commit: 71 at `ce32a18`, 110 at `c5b6616` and `9a8dbb4`, 122 after pull request #1 (`82db4fa`), 142 after #6 (`754bed2`), 150 after #7 (`5fe4a0f`), 209 now. Older versions of the README also said 109; that number was one too low.
+The number of tests over time, from `pytest --collect-only -q` on each commit: 71 at `ce32a18`, 110 at `c5b6616` and `9a8dbb4`, 122 after pull request #1 (`82db4fa`), 142 after #6 (`754bed2`), 150 after #7 (`5fe4a0f`), 214 now. Older versions of the README also said 109; that number was one too low.

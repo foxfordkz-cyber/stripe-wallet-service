@@ -41,7 +41,7 @@ All money fields are **`BIGINT` in cents**. HTTP carries integers, and fractions
 
 ### The append-only ledger
 
-`ledger_entries` is **append-only**. There is no separate database role: the application and Alembic use one user. Two things keep the ledger unchanged. In the code, the ledger is reachable only through the function that adds an entry and through reads. The migrations create two triggers on `ledger_entries`, `BEFORE UPDATE OR DELETE` for rows and `BEFORE TRUNCATE` for the statement (a row trigger does not fire on `TRUNCATE`), and both stop the operation with an error. This protects from a mistake, not from the table owner or a superuser. A refund adds a new row, and the original debit stays. Unfinished top-ups are visible in the list of top-ups, and refused payments in the answers to the commands. They do not appear in the money history.
+`ledger_entries` is **append-only**. There is no separate database role: the application and Alembic use one user. Two things keep the ledger unchanged. In the code, the ledger is reachable only through the function that adds an entry and through reads. The migrations create two triggers on `ledger_entries`, `BEFORE UPDATE OR DELETE` for rows and `BEFORE TRUNCATE` for the statement (a row trigger does not fire on `TRUNCATE`), and both stop the operation with an error. This protects from a mistake, not from the table owner or a superuser. Two more triggers (migration `0005`) run at every commit and tie the balance to the ledger: a change of `wallets` must be exactly the sum of the entries that it numbers, and a new entry must be included in `last_seq` of its wallet. So a wrong `UPDATE wallets` cannot make or lose money without an entry (`23514`). The check reads only the new entries, not the whole history. A refund adds a new row, and the original debit stays. Unfinished top-ups are visible in the list of top-ups, and refused payments in the answers to the commands. They do not appear in the money history.
 
 | `kind` | Source and sign, checked by one `CHECK` | [Partial unique index](https://www.postgresql.org/docs/17/indexes-partial.html) |
 | --- | --- | --- |
@@ -58,7 +58,7 @@ All money fields are **`BIGINT` in cents**. HTTP carries integers, and fractions
 3. The entries of an order match the table of transitions below. The debit and the refund equal the fixed price of the order.
 4. For a `succeeded` top-up `reversed_cents` is the sum of its refunds and disputes in the states `pending` and `taken`, but at most its amount. For any other top-up it is zero. For every refund and dispute `taken_cents` is the opposite of the sum of its entries.
 
-The indexes limit the number of entries. That amounts and statuses agree between tables is the work of the common transaction code, and an independent check in the tests compares them in one snapshot. Lists of orders and top-ups use indexes on `(wallet_id, created_at, id)`. Reconcile uses a partial index on `topups(created_at) WHERE status = 'pending'`.
+PostgreSQL checks the first invariant at the commit (migration `0005`), except that only a `reversal` may make a debt. The indexes limit the number of entries. That amounts and statuses agree between tables is the work of the common transaction code, and an independent check in the tests compares them in one snapshot. Lists of orders and top-ups use indexes on `(wallet_id, created_at, id)`. Reconcile uses a partial index on `topups(created_at) WHERE status = 'pending'`.
 
 ## 2. Order states
 
@@ -270,7 +270,8 @@ app/
   cli.py               reconcile, create-wallet, issue-token
 stripe_mock/           core (state and events), server (HTTP), gateway (in the process)
 migrations/            Alembic: 0001 has the schema, partial indexes and the ledger trigger, 0002 refuses TRUNCATE,
-                       0003 adds refunds and disputes, 0004 checks the old rows against its constraints
+                       0003 adds refunds and disputes, 0004 checks the old rows against its constraints,
+                       0005 ties the balances to the ledger
 tests/                 integration and concurrency tests; support/ has barriers, invariants, a client
 scripts/demo.sh        the tests in a throwaway Docker stack
 scripts/smoke.py       the main scenario against the Compose stack

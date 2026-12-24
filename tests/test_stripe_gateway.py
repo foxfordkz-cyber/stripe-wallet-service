@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 import httpx
 import pytest
 import uvicorn
+from sqlalchemy import text
 
 import app.cli as cli
 import app.payments.stripe_gateway as gateway_module
@@ -19,6 +20,8 @@ from stripe_mock.server import app as mock_app
 from tests.conftest import Stack
 from tests.support.customer import Customer
 from tests.support.events import topup_row
+
+EVENTS = ["payment_intent.succeeded", "refund.created"]
 
 
 @pytest.fixture
@@ -93,6 +96,77 @@ async def test_control_routes_make_refunds_and_disputes(http_mock: tuple[Setting
     ]
 
 
+async def reconcile_command(*args: str) -> int:
+    """The command from cron in a thread with its own event loop, without old pending top-ups."""
+    return await asyncio.to_thread(cli.main, ["reconcile", "--older-than", "3650d", "--reversals-within", "1h", *args])
+
+
+async def rows_of(stack: Stack, customer: Customer) -> list[list[tuple]]:
+    async with stack.engine.connect() as conn:
+        return [
+            [tuple(r) for r in await conn.execute(text(f"SELECT * FROM {table} WHERE {key} = :w ORDER BY 1, 2"),
+                                                  {"w": customer.wallet_id})]
+            for table, key in [("wallets", "id"), ("topups", "wallet_id"), ("topup_reversals", "wallet_id"),
+                               ("ledger_entries", "wallet_id")]
+        ]
+
+
+async def test_cli_reconcile_only_reports_refunds_and_disputes_until_it_may_apply_them(
+    stack: Stack, customer: Customer, http_mock: tuple[Settings, MockStripe],
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The first run after the release: old refunds of money that the customer has already spent."""
+    mock_settings, core = http_mock
+    topup_id = (await customer.fund(10_000))["id"]
+    assert (await customer.pay((await customer.create_order())["id"])).status_code == 200
+    intent_id = (await topup_row(stack.engine, topup_id))["stripe_payment_intent_id"]
+    stack.stripe.webhook_mode = "suppress"
+    refund, dispute = stack.stripe.refund(intent_id, 4_000), stack.stripe.dispute(intent_id, 3_000)
+    foreign = core.refund(await paid_intent(core), 500)
+    core.refunds[refund["id"]], core.disputes[dispute["id"]] = refund, dispute
+    monkeypatch.setattr(cli, "get_settings", lambda: mock_settings)
+
+    before = await rows_of(stack, customer)
+    assert await reconcile_command() == 0
+    printed = capsys.readouterr()
+    # The two add up to one debt, as they do when they are applied.
+    assert sorted(printed.out.splitlines()) == sorted([
+        f"{refund['id']} would_apply refund=4000 wallet={customer.wallet_id} balance=0 debt=2000",
+        f"{dispute['id']} would_apply dispute=3000 wallet={customer.wallet_id} balance=0 debt=5000",
+        f"{foreign['id']} unknown refund=500",
+    ])
+    assert "--apply-reversals" in printed.err
+    assert await rows_of(stack, customer) == before
+
+    assert await reconcile_command("--apply-reversals") == 0
+    assert set(capsys.readouterr().out.splitlines()) == {
+        f"{refund['id']} applied", f"{dispute['id']} applied", f"{foreign['id']} unknown"}
+    wallet = await customer.wallet()
+    assert (wallet["balance_cents"], wallet["debt_cents"]) == (0, 5_000)
+
+
+async def test_cli_reconcile_names_a_webhook_endpoint_that_gets_no_refund_events(
+    http_mock: tuple[Settings, MockStripe], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    mock_settings, core = http_mock
+
+    def endpoint(id: str, version: str | None, events: list[str], status: str = "enabled") -> dict:
+        return {"id": id, "object": "webhook_endpoint", "api_version": version, "enabled_events": events,
+                "status": status, "url": "https://wallet.test/webhooks/stripe"}
+
+    core.webhook_endpoints = [
+        endpoint("we_old", "2024-06-20", EVENTS), endpoint("we_all", "2020-08-27", ["*"]),
+        endpoint("we_first_good", "2024-10-28.acacia", EVENTS), endpoint("we_new", "2025-08-27.basil", ["*"]),
+        endpoint("we_unknown", None, EVENTS), endpoint("we_off", "2020-08-27", EVENTS, "disabled"),
+        endpoint("we_other", "2020-08-27", ["customer.created"]),
+    ]
+    monkeypatch.setattr(cli, "get_settings", lambda: mock_settings)
+    assert await reconcile_command() == 0
+    lines = [line for line in capsys.readouterr().err.splitlines() if "we_" in line]
+    assert [next(word for word in line.split() if word.startswith("we_")) for line in lines] == ["we_old", "we_all", "we_unknown"]
+    assert "2024-06-20" in lines[0] and "2024-10-28.acacia" in lines[0]
+
+
 async def test_cli_reconcile_applies_a_lost_refund(
     stack: Stack, customer: Customer, http_mock: tuple[Settings, MockStripe],
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
@@ -106,14 +180,16 @@ async def test_cli_reconcile_applies_a_lost_refund(
     core.refunds[refund["id"]] = refund  # the HTTP mock is another instance: it has only this refund
     monkeypatch.setattr(cli, "get_settings", lambda: mock_settings)
 
-    assert await cli.reconcile(timedelta(days=3650), timedelta(hours=1)) == 0
+    assert await reconcile_command("--apply-reversals") == 0
     assert capsys.readouterr().out.splitlines() == [f"{refund['id']} applied"]
     assert await customer.balance() == 6_000
-    assert await cli.reconcile(timedelta(days=3650), timedelta(hours=1)) == 0
-    assert capsys.readouterr().out == ""
+    for args in ([], ["--apply-reversals"]):
+        assert await reconcile_command(*args) == 0
+        assert capsys.readouterr().out == ""
 
     monkeypatch.setattr(cli, "get_settings", lambda: mock_settings.model_copy(update={"stripe_api_base": "http://127.0.0.1:9"}))
-    assert await cli.reconcile(timedelta(days=3650), timedelta(hours=1)) == 1
+    assert await reconcile_command("--apply-reversals") == 1
+    assert await reconcile_command() == 1
 
 
 async def test_list_reversals_without_an_answer_is_unavailable(settings: Settings) -> None:

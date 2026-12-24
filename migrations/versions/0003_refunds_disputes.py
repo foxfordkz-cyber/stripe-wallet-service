@@ -3,6 +3,10 @@
 Additive: new table, new columns with constant defaults, and a wider CHECK on ledger_entries.
 Existing rows keep their values and stay valid.
 
+It holds exclusive locks on wallets, topups and ledger_entries, so it reads none of them: the
+constraints are NOT VALID, which means that they check new rows only. 0004 checks the old rows
+under a lock that lets reads and writes go on.
+
 Revision ID: 0003
 Revises: 0002
 Create Date: 2026-12-24
@@ -39,14 +43,18 @@ def _ts(name: str) -> sa.Column:
     return sa.Column(name, sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False)
 
 
+def _check_new_rows(name: str, table: str, condition: str) -> None:
+    op.create_check_constraint(op.f(name), table, condition, postgresql_not_valid=True)
+
+
 def upgrade() -> None:
     op.add_column("wallets", _cents("debt_cents"))
-    op.create_check_constraint(op.f("ck_wallets_debt_non_negative"), "wallets", "debt_cents >= 0")
-    op.create_check_constraint(op.f("ck_wallets_balance_or_debt"), "wallets", "balance_cents = 0 OR debt_cents = 0")
+    _check_new_rows("ck_wallets_debt_non_negative", "wallets", "debt_cents >= 0")
+    _check_new_rows("ck_wallets_balance_or_debt", "wallets", "balance_cents = 0 OR debt_cents = 0")
 
     op.add_column("topups", _cents("reversed_cents"))
-    op.create_check_constraint(
-        op.f("ck_topups_reversed_range"),
+    _check_new_rows(
+        "ck_topups_reversed_range",
         "topups",
         "reversed_cents BETWEEN 0 AND amount_cents AND (reversed_cents = 0 OR status = 'succeeded')",
     )
@@ -87,18 +95,31 @@ def upgrade() -> None:
         "topup_reversals",
         ["wallet_id", "topup_id", "reversal_id"],
         ["wallet_id", "topup_id", "id"],
+        postgresql_not_valid=True,
     )
     op.drop_constraint(op.f("ck_ledger_entries_kind_source_sign"), "ledger_entries", type_="check")
-    op.create_check_constraint(op.f("ck_ledger_entries_kind_source_sign"), "ledger_entries", KINDS_0003)
-    op.create_check_constraint(
-        op.f("ck_ledger_entries_reversal_source"),
+    _check_new_rows("ck_ledger_entries_kind_source_sign", "ledger_entries", KINDS_0003)
+    _check_new_rows(
+        "ck_ledger_entries_reversal_source",
         "ledger_entries",
         "(kind IN ('reversal', 'reversal_return')) = (reversal_id IS NOT NULL)",
     )
 
 
 def downgrade() -> None:
-    """Refused by the narrower CHECK if reversals are already in the ledger: entries are never deleted."""
+    """Refused as soon as one refund or dispute is stored, also one that has not moved money yet: its event
+    is in `stripe_events`, so Stripe would not repeat it and the refund would be forgotten."""
+    op.execute(
+        """
+        DO $$
+        BEGIN
+            LOCK TABLE topup_reversals IN ACCESS EXCLUSIVE MODE;
+            IF EXISTS (SELECT 1 FROM topup_reversals) THEN
+                RAISE EXCEPTION 'refunds or disputes are stored, there is no way back to 0002';
+            END IF;
+        END $$
+        """
+    )
     op.drop_constraint(op.f("ck_ledger_entries_reversal_source"), "ledger_entries", type_="check")
     op.drop_constraint(op.f("ck_ledger_entries_kind_source_sign"), "ledger_entries", type_="check")
     op.create_check_constraint(op.f("ck_ledger_entries_kind_source_sign"), "ledger_entries", KINDS_0001)

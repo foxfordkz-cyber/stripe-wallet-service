@@ -110,7 +110,7 @@ docker compose up -d db
 ## What is not covered
 
 - **Real Stripe.** The code uses the official library, but no automatic test talks to Stripe, and the mock covers only the part of PaymentIntents, refunds and disputes used here. Test mode only: a live PaymentIntent is treated as a mismatch.
-- **What to do about a debt.** It blocks payments and is paid by the next money that comes in. There is no message to the customer or the operator and no write-off, an order that is paid but not delivered is not stopped, and the dispute fee of Stripe is not counted.
+- **What to do about a debt.** It blocks payments and is paid by the next money that comes in. Only a line in the log reports it. There is no write-off, an order that is paid but not delivered is not stopped, and the dispute fee of Stripe is not counted.
 - **Payments with a wrong amount.** They are recorded and logged as errors, but there is no alert and no command to credit or close them. A person has to look.
 - **No scheduler.** After a lost webhook a top-up stays `pending`, or a refund stays in the balance, until `reconcile` runs, so it must be put on cron.
 - **The owner of the tables can bypass the ledger triggers.** They stop a wrong query, not an administrator. Production needs a separate database role.

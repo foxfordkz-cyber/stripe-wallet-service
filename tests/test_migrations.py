@@ -1,4 +1,4 @@
-"""Migrations 0002 to 0005 on a database that already holds money: up, down and up again."""
+"""Migrations 0002 to 0006 on a database that already holds money: up, down and up again."""
 
 import asyncio
 import os
@@ -119,6 +119,24 @@ async def test_balance_triggers_go_up_and_down_over_existing_rows(scratch: Async
     assert await forge() is None
     await alembic(scratch, "upgrade", "0005")
     assert await forge() == "23514"
+    assert await ledger(scratch) == rows
+
+
+async def test_worker_queue_goes_up_and_down_and_touches_no_money(scratch: AsyncEngine) -> None:
+    await alembic(scratch, "upgrade", "0005")
+    ids = await paid_wallet(scratch)
+    rows = await ledger(scratch)
+    await alembic(scratch, "upgrade", "0006")
+    async with scratch.begin() as conn:
+        await conn.execute(
+            text("INSERT INTO worker_tasks (key, kind, topup_id, gave_up_at) VALUES ('t', 'topup_pending', :t, now())"), ids)
+    # A sweep that is given up, and a task that does not say for which top-up it is.
+    for row in ("('s', 'sweep_pending', now())", "('x', 'topup_pending', NULL)"):
+        assert await refusal(scratch, f"INSERT INTO worker_tasks (key, kind, gave_up_at) VALUES {row}") == "23514"
+    await alembic(scratch, "downgrade", "0005")
+    async with scratch.connect() as conn:
+        assert await conn.scalar(text("SELECT to_regclass('worker_tasks')")) is None
+    await alembic(scratch, "upgrade", "0006")
     assert await ledger(scratch) == rows
 
 

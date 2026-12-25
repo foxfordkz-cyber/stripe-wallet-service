@@ -43,6 +43,20 @@ class Settings(BaseSettings):
     jwt_audience: str = "wallet"
     service_token: SecretStr
 
+    # The worker (docs/architecture.md, section 4). How often it looks at Stripe is an option of its command.
+    # One attempt has 80% of the lease. After a worker was killed, its task waits until the lease ends.
+    worker_lease_s: float = Field(default=120.0, gt=0)
+    # The pause doubles after every failed attempt. The defaults try for more than 24 hours: a longer outage of
+    # Stripe is rare, and a top-up without a PaymentIntent closes itself after stripe_idempotency_window.
+    worker_max_attempts: int = Field(default=30, ge=1)
+    worker_retry_base_s: float = Field(default=60.0, gt=0)
+    worker_retry_max_s: float = Field(default=3600.0, gt=0)
+    # How long an idle worker waits before it looks into the queue again.
+    worker_poll_s: float = Field(default=2.0, gt=0)
+    # After SIGTERM: time for the attempt that is running. Longer than one request to Stripe, shorter than the
+    # stop_grace_period in docker-compose.yml.
+    worker_stop_timeout_s: float = Field(default=15.0, ge=0)
+
     page_size_default: int = Field(default=50, ge=1)
     page_size_max: int = Field(default=200, ge=1)
 

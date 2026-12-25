@@ -11,7 +11,7 @@ Contents: [scope](#scope), [1. Data](#1-data-and-constraints), [2. Order states]
 - One customer has one wallet in USD, created in advance with a zero balance. The owner is taken from a verified token. A phone and a laptop work with the same wallet.
 - The price comes from the server catalogue by `sku` and is fixed when the order is created. Payment and refund are always for the full amount. The refund goes to the wallet and can be spent as soon as the transaction is committed. Stripe takes part only in top-ups and in what happens to them later: refunds and disputes.
 - Delivery of the digital product means that access is open when the order is `fulfilled` in the same database. If an external system delivers, it needs its own protocol. Partial refunds of an order and withdrawals are out of scope.
-- Docker Compose runs PostgreSQL, the Alembic migrations and FastAPI, and a Stripe mock for local work. The API starts after the migrations succeed. There is no background worker and no queue: everything happens inside an HTTP request.
+- Docker Compose runs PostgreSQL, the Alembic migrations and FastAPI, and a Stripe mock for local work. The API and the worker start after the migrations succeed. Customers and webhooks are served inside their HTTP request; only [the worker](#the-worker) runs in the background, to find what a lost webhook left behind.
 
 ### Simplifications for the test assignment
 
@@ -20,7 +20,7 @@ The scope was planned for 8 to 16 hours. The guarantees of section 1 and the ord
 | Simplification | Price | How to get the full version |
 | --- | --- | --- |
 | `POST /v1/topups` creates the PaymentIntent inside the request | The request waits for Stripe. If Stripe is not available, the client gets `503` and repeats with the same key | Create it in a background worker, the client polls the status |
-| A webhook applies its result at once, in one transaction. A lost webhook is closed by `reconcile` | Reconcile is started by hand, from the CLI by cron, or by a repeat of `POST /v1/topups`. There is no built-in schedule | A queue of `stripe_events` with states and a worker with `next_check_at` |
+| A webhook applies its result at once, in one transaction. A lost webhook is closed by `reconcile` | Until the next sweep of the worker or of cron the top-up is `pending`, by default for up to 30 minutes | A queue of `stripe_events` with states, so that a webhook only stores the event |
 | No separate database role for `ledger_entries` | The code and the triggers keep the ledger unchanged. They stop a wrong query, but the table owner can disable or drop them | An application role with only `SELECT` and `INSERT` on the ledger, Alembic under the schema owner |
 
 ## 1. Data and constraints
@@ -36,6 +36,7 @@ All money fields are **`BIGINT` in cents**. HTTP carries integers, and fractions
 | `ledger_entries` | `wallet_id`, `seq BIGINT`, `kind`, `delta_cents`, `order_id?`, `topup_id?`, `reversal_id?` | `PK(wallet_id, seq)`, `seq > 0`. Sign, source and uniqueness of each entry are described below |
 | `order_commands` | `wallet_id`, `action` (`pay` or `cancel`), `request_key`, `order_id`, `http_status`, `result_code`, `effect_seq?` | `PK(wallet_id, action, request_key)`. Stores the result of a command, also a refusal. On success `(wallet_id, effect_seq)` points at the ledger entry. Several keys may point at one entry |
 | `stripe_events` | `event_id TEXT`, `event_type`, `intent_id`, `topup_id?`, `outcome`, `detail?` | `PK(event_id)` removes repeated deliveries. Outcomes are `applied`, `ignored`, `mismatch`. The row is inserted in the transaction that applies the event. One PaymentIntent may have several events, also those of its refunds and disputes: then `detail` has the Stripe ID, status and amount |
+| `worker_tasks` | `key TEXT`, `kind`, `topup_id?`, `run_at`, `attempts`, `lease?`, `last_error?`, `gave_up_at?` | `PK(key)`, where the key is the top-up ID or the name of a sweep, so a top-up has at most one task. Holds no money and can be deleted at any time: [the worker](#the-worker) fills it again. No foreign key to `topups`, because its check would wait for the lock of a busy top-up |
 
 `wallet_id` in the domain tables points at `wallets.id`. The composite foreign keys `(wallet_id, order_id)` and `(wallet_id, topup_id)` point at the pairs `(wallet_id, id)`, so an entry cannot belong to an order or top-up of another wallet. In the same way `(wallet_id, topup_id, reversal_id)` points at `topup_reversals`. Nothing is deleted by cascade. `stripe_events` keeps the IDs of Stripe without foreign keys, because an event that does not match is stored too.
 
@@ -181,6 +182,28 @@ Money can leave a finished top-up without the wallet service: somebody refunds t
 
 **Why a debt and not a negative balance.** `CHECK (balance_cents >= 0)` is the last defence against spending the same money twice. If a balance could be negative after a dispute, a bug in `pay` would look like a normal dispute. A separate debt keeps the check, and clients that show or compare `balance_cents` stay right. The other ways are worse: to refuse the event would make the ledger differ from the bank, to take only what is left would hide the loss, and to cancel orders would choose for the customer and cannot undo a delivery. The ledger does not split the amount: one entry has the full sum, and `balance_cents - debt_cents` is the sum of all entries.
 
+### The worker
+
+`python -m app.cli worker` repeats what `reconcile` does, without cron. Why its queue is a table and not a broker: [decision-queue.md](decision-queue.md). The code is in [app/worker.py](../app/worker.py) and [app/services/tasks.py](../app/services/tasks.py).
+
+1. **Sweep.** Every `--every` (15 minutes) one of the workers writes a task for each `pending` top-up older than `--older-than`. A second sweep reads the refunds and disputes of the account and, with `--apply-reversals`, writes a task for each top-up whose wallet does not have them yet. A sweep moves no money.
+2. **Take a task.** One short transaction takes the oldest due row with `FOR UPDATE SKIP LOCKED`, counts the attempt and sets a lease of 2 minutes. Another worker skips this row. No transaction is open while Stripe is asked, for the same reason as everywhere in section 3.
+3. **Do it.** The task calls `reconcile(topup_id)`, the function of the service route and of the CLI. An attempt is stopped after 80% of its lease.
+4. **Finish.** The row is deleted. If the top-up is still `pending` because the customer has not paid, the next sweep writes a new task. After an error the row waits for 1 minute, then 2, 4 and so on up to 1 hour. After 30 attempts, a little more than 24 hours, the task is given up: an `ERROR` line and a row in `python -m app.cli tasks` until a person starts it again. A sweep is never given up.
+
+**Killed in the middle.** Nobody has to notice it. PostgreSQL rolls back the open transaction, the lease ends, and the next worker starts the task from the beginning. This is safe at every place:
+
+| Killed | What is stored | What the next attempt does |
+| --- | --- | --- |
+| Before Stripe is asked, or after its answer | Nothing | Asks again. A PaymentIntent that was already made comes back under the same Stripe key |
+| Inside the transaction that credits | Nothing, it is rolled back | Credits |
+| After the credit, before the refund of the same payment | The credit | Sees `succeeded` and takes only the refund |
+| After the money, before the task is deleted | Everything | Finds nothing to do and deletes the task |
+
+**Two workers with one task.** The lease prevents it as long as a worker is not frozen for longer than its lease. If it is, both ask Stripe, and the wallet lock with the status check lets only one of them credit. Each attempt has its own lease ID, so the late worker cannot delete or change the task of the other one. So the queue saves work, and the transaction of section 3 protects the money.
+
+**The end of a process.** After SIGTERM the worker takes no new task and finishes the present one. If that needs more than 15 seconds, it rolls back and hands the task back without counting the attempt. The API answers the requests that are running and then ends. Compose gives both 20 seconds.
+
 ## 5. Integration tests
 
 **Test stand.** pytest with `httpx.AsyncClient` over the ASGI application in the same process, a real PostgreSQL, Alembic migrations from an empty database and the Stripe mock. The application is in the process because the tests need synchronisation points inside transactions. Every test has its own customer and data. The starting balance comes from completed top-ups, and fixtures are committed before the race starts. Every task has its own connection and `AsyncSession`, and the check of the result uses one more connection. One shared transaction with a rollback for all requests would hide the concurrency.
@@ -200,6 +223,7 @@ Money can leave a finished top-up without the wallet service: somebody refunds t
 | A cancel races with a confirmation | Confirm in the mock, suppress the webhook, call `/cancel`. Stripe refuses the cancel, and the result is `succeeded` with one credit. In the second branch the cancel is first: `failed`, no money, and a later confirmation is refused |
 | A crash inside a transaction | Stop the operation after the ledger insert and before the commit. There are no partial changes, not even a row in `stripe_events`. Repeat with the same key or `event_id`: the effect is applied once |
 | A refund or dispute at Stripe | Every rule of [section 4](#refunds-and-disputes-made-at-stripe). All 24 orders of four events end with the same balance. A refund and a payment at the same time, in both orders: either the payment wins and a debt is left, or the refund wins and the payment gets `409`. A refund and a dispute at the same time take together at most the top-up. A lost refund is found by `reconcile` |
+| The worker is killed, frozen, or without its database | The worker is a separate process. It freezes at a chosen place, the test checks the balance there, kills it with SIGKILL and starts another one: one credit, and the ledger matches the balance. Two workers with a chosen and with a free order: Stripe is asked once for each top-up. A database that goes away and comes back, and a task that always fails |
 | A repeated key and changed data | A parallel create with one key makes one resource. Another amount, `sku` or order for the same key gives `409`. An old refusal is replayed after a top-up, a new key can pay. A foreign order, a bad signature and a wrong amount do not change the balance |
 
 After every test an independent check reads the database in one snapshot and checks the four invariants of section 1, with sign, amount, order and owner of the entries. Other tests check that `UPDATE`, `DELETE` and `TRUNCATE` on `ledger_entries` are refused and that a held wallet does not block a payment from another one. Timeouts and deadlocks fail the test even if an automatic retry helped. What each file covers and how to run it: [testing.md](testing.md).
@@ -229,7 +253,8 @@ After every test an independent check reads the database in one snapshot and che
 
 **Limits**
 
-- **No background scheduler.** A lost webhook is closed only by reconcile: put `python -m app.cli reconcile --older-than 15m --apply-reversals` on cron, or call `/internal/topups/{id}/reconcile`. Until then the top-up is `pending`, and a refund or dispute is not in the balance. The CLI looks at refunds and disputes created in the last 120 days; for an older one use `--reversals-within` or the service route.
+- **A lost webhook is found late.** Only reconcile closes it: [the worker](#the-worker), `python -m app.cli reconcile --older-than 15m --apply-reversals` on cron, or a call of `/internal/topups/{id}/reconcile`. Until then the top-up is `pending`, and a refund or dispute is not in the balance. The worker and the CLI look at refunds and disputes created in the last 120 days; for an older one use `--reversals-within` or the service route.
+- **The worker does its tasks one after another** and tells nobody when it gives one up, except by an `ERROR` line and the exit code of `cli tasks`. After a kill a task waits until its lease ends, up to 2 minutes, a sweep up to `--every`. The load that one worker can carry was not measured.
 - **`POST /v1/topups` waits for Stripe** (timeout 10 seconds per request to Stripe). If Stripe fails, the client gets `503` and repeats with the same key.
 - **Stripe also saves a `500` under the key.** Then every repeat gets the same `500`, and the top-up stays `pending` until the 24 hours are over. A new top-up with a new key works.
 - **The placeholders in `docker-compose.yml` are public.** With the mock this is fine. With the real Stripe (`STRIPE_API_BASE` is empty) the application refuses to start with them. An empty `STRIPE_WEBHOOK_SECRET` or `SERVICE_TOKEN` is never accepted.
@@ -249,7 +274,7 @@ After every test an independent check reads the database in one snapshot and che
 - **A dispute that is lost after it was won stays `returned`.** An event about it looks like a late one and is ignored. `reconcile` reports it as `mismatch` on every run, and a person has to decide: the money is not taken a second time.
 - **The version before refunds and disputes cannot run next to this one**, and after the first stored refund there is no way back to it. The order of the release is in [operations.md](operations.md#release-with-refunds-and-disputes-migrations-0003-and-0004).
 - **Refunds and disputes of other payments** in the same Stripe account are stored as `mismatch`, because the service does not know their PaymentIntent.
-- **Abandoned top-ups do not close by themselves**, and every reconcile makes a request to Stripe for each `pending` top-up older than the limit. A wallet that stays locked is skipped with `database_busy`, and the next run tries it again.
+- **Abandoned top-ups do not close by themselves**, and every reconcile makes a request to Stripe for each `pending` top-up older than the limit. A wallet that stays locked is skipped with `database_busy`, and the next run tries it again. An unexpected error in one top-up still ends a run of the CLI, also for the top-ups after it; the worker goes on.
 - **An `sk_live_` key is not refused at the start.** It cannot take money: every top-up ends as `provider_mismatch` without a secret.
 - **Above READ COMMITTED more transactions are re-run**, and with the default 3 attempts a burst on one wallet gives `503` ([testing.md](testing.md#isolation-levels)).
 - No partial refunds of an order, no withdrawals, no other currencies.
@@ -265,14 +290,15 @@ app/
   auth.py              HS256 customer tokens, service token
   catalog.py, schemas.py, errors.py
   api/                 wallet, topups, orders, internal, webhooks
-  services/            locking, ledger, orders, topups, reversals, wallet, pages
+  services/            locking, ledger, orders, topups, reversals, wallet, pages, tasks (the queue of the worker)
   payments/            gateway contract and its implementation with stripe-python
-  cli.py               reconcile, create-wallet, issue-token
+  worker.py            the loop of the worker and its end after SIGTERM
+  cli.py               reconcile, worker, tasks, create-wallet, issue-token
 stripe_mock/           core (state and events), server (HTTP), gateway (in the process)
 migrations/            Alembic: 0001 has the schema, partial indexes and the ledger trigger, 0002 refuses TRUNCATE,
                        0003 adds refunds and disputes, 0004 checks the old rows against its constraints,
-                       0005 ties the balances to the ledger
+                       0005 ties the balances to the ledger, 0006 adds the queue of the worker
 tests/                 integration and concurrency tests; support/ has barriers, invariants, a client
 scripts/demo.sh        the tests in a throwaway Docker stack
-scripts/smoke.py       the main scenario against the Compose stack
+scripts/smoke.py       the main scenario against the Compose stack, smoke_worker.py: a lost webhook
 ```

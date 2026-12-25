@@ -92,6 +92,16 @@ class ReversalPreview:
     debt_cents: int = 0
 
 
+def reversal_line(p: ReversalPreview) -> tuple[str, str]:
+    """(Stripe ID, what would happen) for a person to read."""
+    outcome = "would_apply" if p.outcome == "applied" else p.outcome
+    if outcome != "ignored":
+        outcome += f" {p.reversal.kind}={p.reversal.amount}"
+    if p.outcome == "applied":
+        outcome += f" topup={p.topup_id} wallet={p.wallet_id} balance={p.balance_cents} debt={p.debt_cents}"
+    return p.reversal.id, outcome
+
+
 class _Undo(Exception):
     """Ends a transaction that must not be committed."""
 
@@ -225,7 +235,8 @@ class TopupService:
     async def preview_reversals(self, created_within: timedelta) -> list[ReversalPreview]:
         """What `reconcile_reversals` would do now. It runs the same code and rolls it back. One transaction
         for each wallet, because refunds of several top-ups add up to one debt; the wallet lock comes first
-        as everywhere, so holding several top-ups of this wallet cannot make a waiting cycle."""
+        as everywhere, so holding several top-ups of this wallet cannot make a waiting cycle. A wallet that
+        fails is reported as `error`, and the others are still read."""
         previews: list[ReversalPreview] = []
         by_wallet: dict[uuid.UUID, list[tuple[uuid.UUID, ReversalSnapshot]]] = {}
         for reversal, target in await self._recent_reversals(created_within):
@@ -238,6 +249,9 @@ class TopupService:
                 previews += await self._preview_wallet(wallet_id, found)
             except DatabaseBusy:
                 previews += [ReversalPreview(reversal, "database_busy", topup_id, wallet_id) for topup_id, reversal in found]
+            except Exception:
+                log.exception("refunds and disputes not checked wallet_id=%s", wallet_id)
+                previews += [ReversalPreview(reversal, "error", topup_id, wallet_id) for topup_id, reversal in found]
         return previews
 
     async def _preview_wallet(

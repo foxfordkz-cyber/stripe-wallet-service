@@ -15,7 +15,7 @@ You need Docker with Compose v2 and bash.
 ```bash
 git clone https://github.com/foxfordkz-cyber/stripe-wallet-service && cd stripe-wallet-service
 scripts/demo.sh          # $100 on the wallet, two orders of $80 paid at the same time
-scripts/demo.sh --full   # all 236 tests
+scripts/demo.sh --full   # all 272 tests
 ```
 
 The script starts PostgreSQL 17 and a test container, runs the migrations and the tests, and removes everything it created. It publishes no ports and does not read your `.env` or `DATABASE_URL`. The exit code is the one of pytest.
@@ -78,6 +78,7 @@ sequenceDiagram
 | `client_secret` is returned only for a PaymentIntent that matches the top-up and is not paid | [`test_mismatched_create_intent_never_exposes_client_secret`](tests/test_topups.py), [`test_retry_of_a_mispaid_topup_never_returns_the_secret`](tests/test_webhooks.py) |
 | A top-up with a payment on record is not closed as `failed` | [`test_mispaid_unbound_topup_is_not_closed_as_failed`](tests/test_webhooks.py), [`test_cancel_waiting_behind_a_mispaid_event_does_not_close_the_topup`](tests/test_webhooks.py) |
 | A crash before the commit leaves nothing behind, and a retry works | [`test_crash_inside_payment_transaction_leaves_no_trace`](tests/test_ledger_immutability.py), [`test_crash_inside_webhook_transaction_then_redelivery_applies_once`](tests/test_ledger_immutability.py) |
+| A worker that is killed while it looks for lost payments credits them once after the restart, also if two workers run | [`test_worker_crash.py`](tests/test_worker_crash.py), [`test_two_workers_never_take_the_same_topup`](tests/test_worker.py) |
 | `UPDATE`, `DELETE` and `TRUNCATE` on the ledger are refused by the database | [`test_ledger_rejects_update_and_delete`](tests/test_ledger_immutability.py), [`test_ledger_rejects_truncate`](tests/test_ledger_immutability.py) |
 | A balance cannot change without a ledger entry for the same amount, also not by hand in SQL | [`test_database_refuses_a_balance_that_the_ledger_does_not_explain`](tests/test_ledger_immutability.py) |
 | A customer cannot see or change another customer's orders and top-ups | [`test_another_customer_cannot_touch_my_orders_or_topups`](tests/test_security.py) |
@@ -90,7 +91,7 @@ After every test the whole database is checked in one snapshot ([`invariants.py`
 ## Run the service
 
 ```bash
-docker compose --profile mock up -d --build   # PostgreSQL, migrations, API on :8000, Stripe mock on :12111
+docker compose --profile mock up -d --build   # PostgreSQL, migrations, API on :8000, worker, Stripe mock on :12111
 python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 .venv/bin/python scripts/smoke.py             # top up, pay, cancel, check the history
 docker compose --profile mock down            # add -v to delete the data
@@ -113,7 +114,7 @@ docker compose up -d db
 - **Real Stripe.** The code uses the official library, but no automatic test talks to Stripe, and the mock covers only the part of PaymentIntents, refunds and disputes used here. Test mode only: a live PaymentIntent is treated as a mismatch.
 - **What to do about a debt.** It blocks payments and is paid by the next money that comes in. Only a line in the log reports it. There is no write-off, an order that is paid but not delivered is not stopped, and the dispute fee of Stripe is not counted.
 - **Payments with a wrong amount.** They are recorded and logged as errors, but there is no alert and no command to credit or close them. A person has to look.
-- **No scheduler.** After a lost webhook a top-up stays `pending`, or a refund stays in the balance, until `reconcile` runs, so it must be put on cron. For refunds and disputes the command only reports; `--apply-reversals` applies them.
+- **A lost webhook is found late.** The worker (or `reconcile` from cron) looks every 15 minutes at top-ups that are older than 15 minutes. Lost refunds and disputes are only reported until `--apply-reversals` is set. Nobody gets an alert when the worker gives a task up.
 - **The owner of the tables can bypass the ledger triggers.** They stop a wrong query, not an administrator. Production needs a separate database role.
 - **Stricter isolation levels need more retries.** The results stay correct, but with the default 3 attempts a burst on one wallet gives some clients `503`, and they have to repeat the request.
 - **No partial refunds of an order, withdrawals, other currencies, metrics or rate limits.** Load was not measured.
@@ -126,6 +127,7 @@ The full list with reasons: [docs/architecture.md, section 7](docs/architecture.
 | --- | --- |
 | [app/services/locking.py](app/services/locking.py) | The one lock order used by every write |
 | [app/services/orders.py](app/services/orders.py), [topups.py](app/services/topups.py), [reversals.py](app/services/reversals.py), [ledger.py](app/services/ledger.py) | Order states, top-ups and Stripe results, refunds and disputes at Stripe, ledger entries |
+| [app/worker.py](app/worker.py), [app/services/tasks.py](app/services/tasks.py) | The worker that runs `reconcile` without cron, and its queue in PostgreSQL. [Why not Celery](docs/decision-queue.md) |
 | [app/db.py](app/db.py) | Transactions and their retries |
 | [stripe_mock/](stripe_mock) | The Stripe mock: signed webhooks, lost answers, declined cards, refunds, disputes |
 | [docs/architecture.md](docs/architecture.md) | Design: tables, states, locks, API, decisions, limits |
